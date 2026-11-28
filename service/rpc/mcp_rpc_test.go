@@ -112,6 +112,21 @@ func TestCallAgent_HappyPath_DelivlersResultByTaskID(t *testing.T) {
 	}
 }
 
+func TestCallAgent_CanceledRequestDoesNotDispatch(t *testing.T) {
+	stream := newFakeStream()
+	defer installFakeServer(t, 42, stream)()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := CallAgent(ctx, 42, model.TaskTypeFsRead, model.FsReadRequest{Path: "synthetic"}, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled call returned %v", err)
+	}
+	select {
+	case <-stream.sent:
+		t.Fatal("canceled request was dispatched to agent")
+	default:
+	}
+}
+
 func TestCallAgent_Timeout(t *testing.T) {
 	stream := newFakeStream()
 	cleanup := installFakeServer(t, 43, stream)

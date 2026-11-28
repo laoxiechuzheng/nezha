@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -148,14 +149,25 @@ func setupRetryServerTransferFixture(t *testing.T) func() {
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	assert.NoError(t, err)
-	assert.NoError(t, db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}))
+	assert.NoError(t, db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}, &model.User{}))
 	singleton.DB = db
 	singleton.ServerShared = singleton.NewServerClass()
-	singleton.UserInfoMap = map[uint64]model.UserInfo{
+	users := map[uint64]model.UserInfo{
 		100: {Role: model.RoleMember, AgentSecret: "alice-secret"},
 		200: {Role: model.RoleMember, AgentSecret: "bob-secret"},
 		300: {Role: model.RoleMember, AgentSecret: "charlie-secret"},
+		999: {Role: model.RoleAdmin, AgentSecret: "fixture-admin-agent-secret"},
 	}
+	for id, info := range users {
+		info.Username = fmt.Sprintf("fixture-transfer-user-%d", id)
+		assert.NoError(t, db.Create(&model.User{
+			Common: model.Common{ID: id}, Username: info.Username, Role: info.Role, AgentSecret: info.AgentSecret,
+		}).Error)
+		users[id] = info
+	}
+	singleton.UserLock.Lock()
+	singleton.UserInfoMap = users
+	singleton.UserLock.Unlock()
 	singleton.ServerTransferShared = singleton.NewServerTransferClass()
 
 	return func() {
@@ -165,7 +177,9 @@ func setupRetryServerTransferFixture(t *testing.T) func() {
 		singleton.DB = originalDB
 		singleton.ServerShared = originalShared
 		singleton.ServerTransferShared = originalTransferShared
+		singleton.UserLock.Lock()
 		singleton.UserInfoMap = originalUserMap
+		singleton.UserLock.Unlock()
 	}
 }
 

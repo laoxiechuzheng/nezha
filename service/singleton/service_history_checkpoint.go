@@ -1,7 +1,7 @@
 package singleton
 
 import (
-	"log"
+	"errors"
 	"time"
 
 	"github.com/nezhahq/nezha/model"
@@ -13,9 +13,9 @@ const serviceHistoryCheckpointInterval = time.Minute
 // TSDB stores every probe. One real point per minute plus every state change
 // is enough to preserve a useful timeline if a container is ever recreated
 // with a missing TSDB mount, without returning to high-frequency SQLite growth.
-func (ss *ServiceSentinel) persistServiceHistoryCheckpoint(serviceID, serverID uint64, at time.Time, delay float64, successful bool, message string) {
+func (ss *ServiceSentinel) persistServiceHistoryCheckpoint(serviceID, serverID uint64, at time.Time, delay float64, successful bool, message string) error {
 	if DB == nil {
-		return
+		return errors.New("SQLite service history database is unavailable")
 	}
 
 	key := serviceHistoryCheckpointKey{serviceID: serviceID, serverID: serverID}
@@ -29,7 +29,7 @@ func (ss *ServiceSentinel) persistServiceHistoryCheckpoint(serviceID, serverID u
 		at.Sub(checkpoint.writtenAt) >= serviceHistoryCheckpointInterval
 	ss.historyCheckpointLock.Unlock()
 	if !shouldWrite {
-		return
+		return nil
 	}
 
 	if len(message) > 512 {
@@ -48,11 +48,11 @@ func (ss *ServiceSentinel) persistServiceHistoryCheckpoint(serviceID, serverID u
 		history.Down = 1
 	}
 	if err := DB.Create(history).Error; err != nil {
-		log.Printf("NEZHA>> Failed to save SQLite service history checkpoint: %v", err)
-		return
+		return err
 	}
 
 	ss.historyCheckpointLock.Lock()
 	ss.historyCheckpoints[key] = serviceHistoryCheckpoint{writtenAt: at, successful: successful}
 	ss.historyCheckpointLock.Unlock()
+	return nil
 }

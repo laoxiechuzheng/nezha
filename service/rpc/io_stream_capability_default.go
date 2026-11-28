@@ -4,6 +4,8 @@ package rpc
 
 import "context"
 
+func (*NezhaHandler) clearAgentCompatCapabilitiesLocked() {}
+
 func (*NezhaHandler) RegisterAgentCompatIOStreamCapability(context.Context, AgentCompatCapabilityRegistration) (AgentCompatIOStreamCapability, error) {
 	return AgentCompatIOStreamCapability{}, ErrAgentCompatCapabilityUnavailable
 }

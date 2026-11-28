@@ -2,7 +2,10 @@ package model
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +25,104 @@ func (runtimeOwnershipStream) SetTrailer(metadata.MD)       {}
 func (runtimeOwnershipStream) Context() context.Context     { return context.Background() }
 func (runtimeOwnershipStream) SendMsg(any) error            { return nil }
 func (runtimeOwnershipStream) RecvMsg(any) error            { return nil }
+
+type runtimeTaskStream struct {
+	pb.NezhaService_RequestTaskServer
+	send func(*pb.Task) error
+}
+
+func (s runtimeTaskStream) Send(task *pb.Task) error { return s.send(task) }
+
+func TestServerSendTaskIfAdmission(t *testing.T) {
+	s := &Server{}
+	task := &pb.Task{Type: TaskTypeKeepalive}
+	called, err := s.SendTaskIf(task, func() bool {
+		t.Error("offline stream must not run the admission callback")
+		return true
+	})
+	require.False(t, called)
+	require.ErrorIs(t, err, ErrTaskStreamOffline)
+
+	var delivered []*pb.Task
+	s.SetTaskStream(runtimeTaskStream{send: func(task *pb.Task) error {
+		delivered = append(delivered, task)
+		return nil
+	}})
+	called, err = s.SendTaskIf(task, func() bool { return false })
+	require.False(t, called)
+	require.NoError(t, err)
+	require.Empty(t, delivered)
+	called, err = s.SendTaskIf(task, func() bool { return true })
+	require.True(t, called)
+	require.NoError(t, err)
+	require.Equal(t, []*pb.Task{task}, delivered)
+}
+
+func TestServerSendTaskIfRechecksAfterWaitingForStreamLock(t *testing.T) {
+	s := &Server{}
+	started, release, ordinaryDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var deliveries atomic.Uint64
+	s.SetTaskStream(runtimeTaskStream{send: func(task *pb.Task) error {
+		deliveries.Add(1)
+		if task.Type == TaskTypeKeepalive {
+			close(started)
+			<-release
+		}
+		return nil
+	}})
+	var workers sync.WaitGroup
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer func() { unblock(); workers.Wait() }()
+	workers.Go(func() { ordinaryDone <- s.SendTask(&pb.Task{Type: TaskTypeKeepalive}) })
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ordinary SendTask did not acquire the stream lock")
+	}
+
+	var allowed atomic.Bool
+	allowed.Store(true)
+	var checks atomic.Uint64
+	finished := make(chan struct{})
+	var called bool
+	var err error
+	workers.Go(func() {
+		defer close(finished)
+		called, err = s.SendTaskIf(&pb.Task{Type: TaskTypeServerTransferApply}, func() bool {
+			checks.Add(1)
+			return allowed.Load()
+		})
+	})
+	stacks := make([]byte, 64<<10)
+	require.Eventually(t, func() bool {
+		for {
+			n := runtime.Stack(stacks, true)
+			if n < len(stacks) {
+				for block := range strings.SplitSeq(string(stacks[:n]), "\n\n") {
+					if strings.Contains(block, "[sync.Mutex.Lock]") && strings.Contains(block, "TestServerSendTaskIfRechecksAfterWaitingForStreamLock.func") &&
+						strings.Contains(block, "model.(*Server).SendTaskIf(") {
+						return true
+					}
+				}
+				return false
+			}
+			stacks = make([]byte, 2*len(stacks))
+		}
+	}, 2*time.Second, time.Millisecond, "guarded send never queued on the holder mutex")
+	require.Zero(t, checks.Load(), "the check must not run while still queued")
+	allowed.Store(false)
+	unblock()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("guarded send did not finish")
+	}
+	require.NoError(t, <-ordinaryDone)
+	require.False(t, called)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, checks.Load())
+	require.EqualValues(t, 1, deliveries.Load(), "only the ordinary task reached the stream")
+}
 
 func TestServerRuntimeOwnership_replacementAdoptsHolderBeforeFirstAttach(t *testing.T) {
 	old := &Server{State: &HostState{Uptime: 1}, Host: &Host{BootTime: 10}}
@@ -369,6 +470,133 @@ func TestServerRuntimeOwnership_failedRestartAllowsHourlyRecordThenRetry(t *test
 	require.Equal(t, 1, records)
 	require.Equal(t, uint64(0), result.Transfer.In)
 	require.Equal(t, uint64(0), result.Transfer.Out)
+}
+
+func TestServerRuntimeOwnership_failedTransferWriteDoesNotAdvance(t *testing.T) {
+	server := &Server{Common: Common{ID: 54}}
+	InitServer(server)
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{NetInTransfer: 150, NetOutTransfer: 200}, time.Unix(10, 0)))
+	require.True(t, server.SetTransferSnapshots(80, 95))
+	hour := time.Unix(60, 0)
+	require.ErrorIs(t, server.RecordTransferDelta(hour, func(record Transfer) error {
+		require.Equal(t, uint64(54), record.ServerID)
+		require.Equal(t, uint64(70), record.In)
+		require.Equal(t, uint64(105), record.Out)
+		require.Equal(t, hour, record.CreatedAt)
+		return context.DeadlineExceeded
+	}), context.DeadlineExceeded)
+	_, _, in, out := server.TransferSnapshotDelta()
+	require.Equal(t, uint64(80), in)
+	require.Equal(t, uint64(95), out)
+	require.NoError(t, server.RecordTransferDelta(hour, func(record Transfer) error {
+		require.Equal(t, uint64(70), record.In)
+		require.Equal(t, uint64(105), record.Out)
+		return nil
+	}))
+	require.NoError(t, server.RecordTransferDelta(hour, func(Transfer) error {
+		t.Error("the already persisted delta must not be written twice")
+		return nil
+	}))
+}
+
+func TestServerRuntimeOwnership_slowTransferDoesNotBlockUnrelatedNodes(t *testing.T) {
+	a := &Server{Common: Common{ID: 1}}
+	InitServer(a)
+	lease := a.AttachStateStream(runtimeOwnershipStream{})
+	reportedAt := time.Unix(100, 0)
+	require.True(t, lease.UpdateState(&HostState{NetInTransfer: 150, NetOutTransfer: 250}, reportedAt))
+	require.True(t, a.SetTransferSnapshots(100, 200))
+
+	var workers sync.WaitGroup
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		unblock()
+		workers.Wait()
+	}()
+	writing := make(chan Transfer, 1)
+	written := make(chan error, 1)
+	workers.Go(func() {
+		written <- a.RecordTransferDelta(reportedAt, func(record Transfer) error {
+			writing <- record
+			<-release
+			return nil
+		})
+	})
+	select {
+	case record := <-writing:
+		require.Equal(t, Transfer{Common: Common{CreatedAt: reportedAt}, ServerID: 1, In: 50, Out: 50}, record)
+	case <-time.After(2 * time.Second):
+		t.Fatal("node A did not enter the transfer writer")
+	}
+
+	attachStarted, copyStarted := make(chan struct{}), make(chan struct{})
+	attached := make(chan StateStreamLease, 1)
+	copied := make(chan struct{})
+	replacement := &Server{Common: Common{ID: a.ID}}
+	workers.Go(func() {
+		close(attachStarted)
+		attached <- a.AttachStateStream(runtimeOwnershipStream{})
+	})
+	workers.Go(func() {
+		close(copyStarted)
+		replacement.CopyFromRunningServer(a)
+		close(copied)
+	})
+	<-attachStarted
+	<-copyStarted
+	select {
+	case <-attached:
+		t.Fatal("node A attached a stream while the transfer writer held its lock")
+	case <-copied:
+		t.Fatal("node A copied its runtime while the transfer writer held its lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	b, c := &Server{}, &Server{}
+	InitServer(b)
+	require.Nil(t, c.runtime.Load())
+	ready := make(chan struct{}, 2)
+	for name, node := range map[string]*Server{"B": b, "C": c} {
+		workers.Go(func() {
+			newLease := node.AttachStateStream(runtimeOwnershipStream{})
+			applied := newLease.UpdateState(&HostState{Uptime: 7}, reportedAt)
+			result, err := node.RuntimeHandle().ApplyHostReport(&Host{Version: name}, reportedAt, nil)
+			before := node.RuntimeSnapshot()
+			current := &Server{}
+			current.CopyFromRunningServer(node)
+			if !applied || err != nil || !result.Applied || before.Host == nil || before.Host.Version != name || before.State == nil || before.State.Uptime != 7 {
+				t.Errorf("node %s did not apply its reports: state=%t host=%+v err=%v snapshot=%+v", name, applied, result, err, before)
+			}
+			if after := current.RuntimeSnapshot(); !after.LastReportAt.Equal(before.LastReportAt) || after.Host == nil || after.Host.Version != name || after.State == nil || after.State.Uptime != 7 {
+				t.Errorf("node %s did not preserve its runtime across copy: %+v", name, after)
+			}
+			ready <- struct{}{}
+		})
+	}
+	deadline := time.After(500 * time.Millisecond)
+	for range 2 {
+		select {
+		case <-ready:
+		case <-deadline:
+			t.Fatal("an unrelated node was blocked by node A's pending runtime operations")
+		}
+	}
+
+	unblock()
+	workers.Wait()
+	require.NoError(t, <-written)
+	currentLease := <-attached
+	snapshot := replacement.RuntimeSnapshot()
+	require.Equal(t, uint64(150), snapshot.State.NetInTransfer)
+	require.Equal(t, uint64(250), snapshot.State.NetOutTransfer)
+	require.Equal(t, uint64(150), snapshot.PrevTransferInSnapshot)
+	require.Equal(t, uint64(250), snapshot.PrevTransferOutSnapshot)
+	require.Equal(t, reportedAt, snapshot.LastActive)
+	require.Equal(t, reportedAt, snapshot.LastReportAt)
+	require.False(t, lease.Clear())
+	require.True(t, replacement.ClearStateStreamIfCurrent(currentLease))
 }
 
 func TestServerRuntimeOwnership_clearKeepsLastReportAt(t *testing.T) {

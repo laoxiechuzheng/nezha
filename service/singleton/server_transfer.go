@@ -1,9 +1,13 @@
 package singleton
 
 import (
+	"cmp"
+	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -75,13 +79,22 @@ const serverTransferTimeoutTickInterval = 30 * time.Second
 
 const defaultRevertDeliveryRecoveryWindow = defaultServerTransferTimeout
 
+const (
+	serverTransferSourceDeletedUnconfirmed = "source user deleted; delivery unconfirmed"
+	serverTransferSourceDeletedRetained    = "source user deleted; previous credential retained"
+)
+
 // ServerTransferClass is the singleton holding pending transfers and their
 // subscribers. All mutating operations go through methods so DB and in-memory
 // state stay in sync.
 type ServerTransferClass struct {
-	mu               sync.RWMutex
-	pending          map[uint64]*model.ServerTransfer
-	revertDeliveries map[uint64]*model.ServerTransfer
+	mu      sync.RWMutex
+	pending map[uint64]*model.ServerTransfer
+	// dispatchedPending 记录已通过流锁内准入、可能送达的 Pending；不以 Send 返回值推断送达。
+	dispatchedPending map[uint64]struct{} // key: transfer ID
+	// 未确认的前向凭据按节点和转移 ID 升序保存，新 Pending 不代表 Agent 已换密。
+	unconfirmedDispatched map[uint64][]*model.ServerTransfer
+	revertDeliveries      map[uint64]*model.ServerTransfer
 	// revertRecovery holds RevertHandshakeSecrets the dashboard has pushed
 	// but the agent has not yet acknowledged, in the window between Cancel/
 	// Fail/Timeout and either the agent's reconnect (which MarkRevertDelivered
@@ -128,22 +141,11 @@ type ServerTransferClass struct {
 	// this code path, so a stolen per-transfer secret cannot authenticate
 	// even if the attacker can forge a terminal row in the DB.
 	terminalSecretRecovery map[uint64]*model.ServerTransfer
-	// verifiedHandshakes maps serverID -> the HandshakeSecret of the most
-	// recent Verified transfer that landed on this server. PushIfOnline
-	// delivers ONLY the per-transfer HandshakeSecret to the agent, never a
-	// long-term user-global AgentSecret, so once MarkVerified completes the
-	// agent's persistent on-disk credential for this server IS the handshake
-	// secret. Auth has to keep accepting it for that (serverID, secret) pair
-	// on every subsequent reconnect, or the agent silently locks itself out
-	// the next time the gRPC stream drops. Invalidated when a new transfer
-	// is initiated for the same server (Initiate / Register).
+	// verifiedHandshakes 保存节点最近确认的前向或回退凭据。新转移开始、
+	// 来源删除或发送未确认都不覆盖它，只有 Agent 确实带着新凭据重连才会替换。
 	verifiedHandshakes map[uint64]string
-	// initiating tracks servers whose InitiateExclusive call is currently
-	// running the DB transaction. It exists separately from `pending`
-	// because the row hasn't been Registered yet — without this set, two
-	// concurrent callers could both pass the HasPending guard, both run
-	// their transactions, and both succeed in creating Pending rows.
-	initiating map[uint64]bool
+	// initiating 是每个节点的转移占位，值为 0 或在缓存发布前已被删用户流程终止的转移 ID。
+	initiating map[uint64]uint64
 	// applyConfigSendLocks orders ApplyConfig sends per server transfer lifecycle.
 	// Do not use c.mu for this: stream.Send may block, but stale new-secret
 	// pushes and cancel/fail/timeout revert pushes must not overtake each other
@@ -154,9 +156,15 @@ type ServerTransferClass struct {
 	subs      map[uint64]chan *model.ServerTransfer
 	nextSubID uint64
 
-	timeout  time.Duration
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	timeout   time.Duration
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	sweepDone chan struct{}
+
+	persistenceErrMu sync.Mutex
+	shutdownErr      error
+	historicalCount  uint64
+	historicalErr    error
 }
 
 // ErrServerAlreadyTransferring is returned by InitiateExclusive when a
@@ -165,6 +173,15 @@ type ServerTransferClass struct {
 // (batch-move, retry) should detect it with errors.Is and translate to
 // their domain-specific status.
 var ErrServerAlreadyTransferring = errors.New("server already has an in-flight transfer")
+
+// ErrServerTransferStopping 表示停机分界后不会再创建新转移。
+var ErrServerTransferStopping = errors.New("dashboard is shutting down; new server transfers are not accepted")
+
+var (
+	errTransferServerMissing  = errors.New("transfer server no longer exists")
+	errTransferUserDeleting   = errors.New("transfer user deletion is in progress")
+	errUnconfirmedNotEligible = errors.New("unconfirmed transfer credential is no longer eligible")
+)
 
 // ErrAgentTooOldForTransfer is returned by InitiateExclusive when the agent's
 // reported build version is older than MinServerTransferAgentVersion and
@@ -203,25 +220,61 @@ func agentSupportsTransfer(s *model.Server) bool {
 // into the in-memory index and starts the timeout sweeper. Called from
 // LoadSingleton.
 func NewServerTransferClass() *ServerTransferClass {
+	c, err := loadServerTransferClass()
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func loadServerTransferClass() (*ServerTransferClass, error) {
+	return loadServerTransferClassWithSweepInterval(serverTransferTimeoutTickInterval)
+}
+
+// transferOwnerReachesLive 沿已保留的归属记录和最后一笔 Pending 核对节点连续性。
+// 归属可达不等于 Agent 已经更换凭据；认证调用者还须核对 ACK 和期限。
+func transferOwnerReachesLive(startOwner, startID, liveOwner uint64, links []model.ServerTransfer, pending *model.ServerTransfer) bool {
+	owner, lastID := startOwner, startID
+	for _, link := range links {
+		if link.ID > lastID && link.FromUserID == owner {
+			owner, lastID = link.ToUserID, link.ID
+		}
+	}
+	return owner == liveOwner || (pending != nil && pending.ID > lastID &&
+		pending.FromUserID == owner && pending.ToUserID == liveOwner)
+}
+
+func retainedTransferLinks(db *gorm.DB) *gorm.DB {
+	return db.Select("id", "server_id", "from_user_id", "to_user_id").
+		Where("status = ? AND acked_at IS NULL AND last_error IN ?", model.ServerTransferStatusCancelled,
+			[]string{serverTransferSourceDeletedUnconfirmed, serverTransferSourceDeletedRetained}).Order("id ASC")
+}
+
+func withoutNewerTransferAck(db *gorm.DB, serverID, transferID uint64) *gorm.DB {
+	return db.Where("NOT EXISTS (SELECT 1 FROM server_transfers AS newer WHERE newer.server_id = ? AND newer.id > ? AND newer.acked_at IS NOT NULL)",
+		serverID, transferID)
+}
+
+func loadServerTransferClassWithSweepInterval(interval time.Duration) (*ServerTransferClass, error) {
 	c := &ServerTransferClass{
 		pending:                make(map[uint64]*model.ServerTransfer),
+		dispatchedPending:      make(map[uint64]struct{}),
+		unconfirmedDispatched:  make(map[uint64][]*model.ServerTransfer),
 		revertDeliveries:       make(map[uint64]*model.ServerTransfer),
 		terminalSecretRecovery: make(map[uint64]*model.ServerTransfer),
 		verifiedHandshakes:     make(map[uint64]string),
-		initiating:             make(map[uint64]bool),
+		initiating:             make(map[uint64]uint64),
 		subs:                   make(map[uint64]chan *model.ServerTransfer),
 		timeout:                defaultServerTransferTimeout,
 		stopCh:                 make(chan struct{}),
+		sweepDone:              make(chan struct{}),
 	}
 
 	var pending []model.ServerTransfer
-	// 不要再吞掉这个错误：旧代码直接 DB.Where(...).Find(&pending) 忽略
-	// res.Error，schema 损坏 / 表丢失 / DB 锁等情况下 pending 会被静默
-	// 留空，所有进行中的 transfer 在 dashboard 重启后就丢失了 auth 容忍窗口，
-	// 对应 agent 会在重连时被拒绝。GORM 默认 logger 也会打这条 SQL，但混在
-	// SQL 日志里很难被注意到；这里显式发一条 NEZHA>> 前缀让运维能立刻看到。
+	// Do not report a ready dashboard if existing agents would lose their
+	// pending, verified, or rollback credentials at startup.
 	if res := DB.Where("status = ?", model.ServerTransferStatusPending).Find(&pending); res.Error != nil {
-		log.Printf("NEZHA>> ServerTransferClass: failed to load pending transfers from DB: %v", res.Error)
+		return nil, fmt.Errorf("load pending transfers: %w", res.Error)
 	}
 	for i := range pending {
 		t := pending[i]
@@ -237,6 +290,16 @@ func NewServerTransferClass() *ServerTransferClass {
 		c.pending[t.ServerID] = &t
 	}
 
+	retainedReasons := []string{serverTransferSourceDeletedUnconfirmed, serverTransferSourceDeletedRetained}
+	var links []model.ServerTransfer
+	if err := retainedTransferLinks(DB).Find(&links).Error; err != nil {
+		return nil, fmt.Errorf("load retained transfer links: %w", err)
+	}
+	retainedLinks := make(map[uint64][]model.ServerTransfer)
+	for _, link := range links {
+		retainedLinks[link.ServerID] = append(retainedLinks[link.ServerID], link)
+	}
+	cutoff := DB.NowFunc().Add(-defaultRevertDeliveryRecoveryWindow)
 	var reverted []model.ServerTransfer
 	// acked_at IS NULL is non-negotiable: MarkRevertDelivered persists
 	// acked_at the moment the agent has provably rotated to the rollback
@@ -248,7 +311,7 @@ func NewServerTransferClass() *ServerTransferClass {
 	// LookupRevertDelivery + LookupByTerminalSecretRecovery paths in
 	// service/rpc/auth.go — readmitting the rolled-back ToUserID's global
 	// AgentSecret long after the rollback has been delivered. ACKed rows
-	// are rebuilt below into verifiedHandshakes from the same acked_at,
+	// are rebuilt below into verifiedHandshakes by transfer generation,
 	// so the long-term credential the agent actually holds on disk still
 	// authenticates.
 	if res := DB.
@@ -256,33 +319,19 @@ func NewServerTransferClass() *ServerTransferClass {
 			model.ServerTransferStatusFailed,
 			model.ServerTransferStatusTimeout,
 			model.ServerTransferStatusCancelled,
-		}, time.Now().Add(-defaultRevertDeliveryRecoveryWindow)).
+		}, cutoff).
+		Where("(last_error IS NULL OR last_error NOT IN ?)", retainedReasons).
 		Order("updated_at ASC").
 		Find(&reverted); res.Error != nil {
-		log.Printf("NEZHA>> ServerTransferClass: failed to load reverted transfer deliveries from DB: %v", res.Error)
+		return nil, fmt.Errorf("load reverted transfer deliveries: %w", res.Error)
 	}
-	for i := range reverted {
-		t := reverted[i]
-		server, ok := ServerShared.Get(t.ServerID)
-		if !ok || server == nil || server.GetUserID() != t.FromUserID {
-			continue
-		}
-		c.revertDeliveries[t.ServerID] = &t
-		c.terminalSecretRecovery[t.ServerID] = &t
-	}
-
-	// Rebuild verifiedHandshakes by merging Verified rows and acked rollback
-	// rows and picking, per server, the credential whose AckedAt is the
-	// newest. That AckedAt is the moment the agent provably rotated to that
-	// secret — so the newest one is the one currently on disk. The old
-	// two-pass "Verified first, rollback only fills empty slots" approach
-	// stranded the agent in the chained transfer+rollback case where the
-	// rollback credential is newer than the older Verified credential.
+	// 合并已确认的前向和回退凭据。ACK 证明 Agent 已换密，自增 ID 决定代际；
+	// acked_at 使用墙钟，不能用来判断当前凭据。
 	var verified []model.ServerTransfer
 	if res := DB.
 		Where("status = ? AND acked_at IS NOT NULL", model.ServerTransferStatusVerified).
 		Find(&verified); res.Error != nil {
-		log.Printf("NEZHA>> ServerTransferClass: failed to load verified transfers from DB: %v", res.Error)
+		return nil, fmt.Errorf("load verified transfers: %w", res.Error)
 	}
 	var rollbackAcked []model.ServerTransfer
 	if res := DB.
@@ -292,61 +341,55 @@ func NewServerTransferClass() *ServerTransferClass {
 			model.ServerTransferStatusCancelled,
 		}).
 		Find(&rollbackAcked); res.Error != nil {
-		log.Printf("NEZHA>> ServerTransferClass: failed to load acked rollback transfers from DB: %v", res.Error)
+		return nil, fmt.Errorf("load acknowledged rollback transfers: %w", res.Error)
 	}
-
+	latestAckedID := make(map[uint64]uint64)
 	type credCandidate struct {
 		serverID   uint64
 		transferID uint64
 		secret     string
 		ackedAt    time.Time
-		isRevert   bool
-		toUserID   uint64
+		ownerID    uint64
 	}
 	candidates := make([]credCandidate, 0, len(verified)+len(rollbackAcked))
-	for i := range verified {
-		t := verified[i]
-		if t.HandshakeSecret == "" || t.AckedAt == nil {
-			continue
+	addCandidate := func(t model.ServerTransfer, owner uint64, secret string) {
+		if secret == "" || t.AckedAt == nil {
+			return // 历史空凭据记录不构成可用的已确认代际。
 		}
 		candidates = append(candidates, credCandidate{
-			serverID:   t.ServerID,
-			transferID: t.ID,
-			secret:     t.HandshakeSecret,
-			ackedAt:    *t.AckedAt,
-			toUserID:   t.ToUserID,
+			serverID: t.ServerID, transferID: t.ID, secret: secret, ackedAt: *t.AckedAt, ownerID: owner,
 		})
+		latestAckedID[t.ServerID] = max(latestAckedID[t.ServerID], t.ID)
 	}
-	for i := range rollbackAcked {
-		t := rollbackAcked[i]
-		if t.RevertHandshakeSecret == "" || t.AckedAt == nil {
+	for _, t := range verified {
+		addCandidate(t, t.ToUserID, t.HandshakeSecret)
+	}
+	for _, t := range rollbackAcked {
+		addCandidate(t, t.FromUserID, t.RevertHandshakeSecret)
+	}
+	for _, t := range reverted {
+		// 与运行态一致：较新的 ACK 退役旧的回滚槽，不能在重建时重新下发。
+		server, ok := ServerShared.Get(t.ServerID)
+		if t.ID <= latestAckedID[t.ServerID] || !ok || server == nil || server.GetUserID() != t.FromUserID {
 			continue
 		}
-		candidates = append(candidates, credCandidate{
-			serverID:   t.ServerID,
-			transferID: t.ID,
-			secret:     t.RevertHandshakeSecret,
-			ackedAt:    *t.AckedAt,
-			isRevert:   true,
-			toUserID:   t.FromUserID,
-		})
+		c.revertDeliveries[t.ServerID] = &t
+		c.terminalSecretRecovery[t.ServerID] = &t
 	}
-	// Sort newest-first by AckedAt, breaking ties with transferID. AckedAt
-	// alone is not enough on platforms whose time.Now() granularity is
-	// coarse (Windows: ~15.6ms): MarkVerified and the immediately-following
-	// MarkRevertDelivered routinely produce identical timestamps, and a
-	// stable sort then leaves the Verified candidate (appended first) ahead
-	// of the rollback that is actually on disk, locking the agent out on
-	// restart. transferID is monotonically increasing within a server's
-	// transfer lifecycle, so the later rotation always wins the tiebreak.
+
+	// 自增 ID 是代际顺序，不受 Windows 时钟粒度或 NTP 回拨影响。
+	// 只有主键相同（正常数据不会出现）时才用确认时间打破平局。
 	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].ackedAt.Equal(candidates[j].ackedAt) {
+		if candidates[i].transferID != candidates[j].transferID {
 			return candidates[i].transferID > candidates[j].transferID
 		}
 		return candidates[i].ackedAt.After(candidates[j].ackedAt)
 	})
 
 	for _, cand := range candidates {
+		if cand.transferID != latestAckedID[cand.serverID] {
+			continue // 即使最新一代无法匹配当前归属，也不能退回已淘汰的凭据。
+		}
 		if _, alreadySeen := c.verifiedHandshakes[cand.serverID]; alreadySeen {
 			continue
 		}
@@ -354,37 +397,97 @@ func NewServerTransferClass() *ServerTransferClass {
 		if !ok || server == nil {
 			continue
 		}
-		// Forward Verified credential is accepted when either the server
-		// still belongs to ToUserID (steady state) or a subsequent transfer
-		// is Pending whose FromUserID equals this ToUserID (chained-transfer
-		// rollover window — agent on disk still holds the previous
-		// HandshakeSecret until MarkVerified on the new transfer).
-		// Rollback credential is accepted only when current owner still
-		// equals the original FromUserID (the rollback target).
-		if cand.isRevert {
-			if server.GetUserID() != cand.toUserID {
-				continue
-			}
-		} else {
-			if server.GetUserID() != cand.toUserID {
-				if pending, hasPending := c.pending[cand.serverID]; !hasPending || pending.FromUserID != cand.toUserID {
-					continue
-				}
-			}
+		if transferOwnerReachesLive(cand.ownerID, cand.transferID, server.GetUserID(), retainedLinks[cand.serverID], c.pending[cand.serverID]) {
+			c.verifiedHandshakes[cand.serverID] = cand.secret
 		}
-		c.verifiedHandshakes[cand.serverID] = cand.secret
 	}
 
-	go c.timeoutSweepLoop()
-	return c
+	// 任一更新的真实 ACK 永久关闭旧的待确认凭据；仅有新 Pending 不影响它。
+	var unconfirmed []model.ServerTransfer
+	if err := DB.Where("status = ? AND acked_at IS NULL AND last_error = ? AND updated_at >= ?",
+		model.ServerTransferStatusCancelled, serverTransferSourceDeletedUnconfirmed, cutoff).
+		Order("id ASC").Find(&unconfirmed).Error; err != nil {
+		return nil, fmt.Errorf("load unconfirmed transfer deliveries: %w", err)
+	}
+	for _, t := range unconfirmed {
+		if t.ID <= latestAckedID[t.ServerID] || t.HandshakeSecret == "" {
+			continue
+		}
+		if server, ok := ServerShared.Get(t.ServerID); ok && server != nil {
+			owner := server.GetUserID()
+			if IsUserActive(owner) && transferOwnerReachesLive(t.ToUserID, t.ID, owner, retainedLinks[t.ServerID], c.pending[t.ServerID]) {
+				c.unconfirmedDispatched[t.ServerID] = append(c.unconfirmedDispatched[t.ServerID], &t)
+			}
+		}
+	}
+
+	go c.timeoutSweepLoop(interval)
+	return c, nil
 }
 
-// Stop terminates the background timeout sweeper. Intended for tests; in
-// production the singleton lives for the lifetime of the process.
+// Stop 请求停止后台超时清扫，不等待当前轮次结束。
 func (c *ServerTransferClass) Stop() {
+	if c == nil || c.stopCh == nil {
+		return
+	}
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 	})
+}
+
+// IsStopping 表示不再接受新的批量转移条目或超时清扫轮次。
+func (c *ServerTransferClass) IsStopping() bool {
+	if IsDashboardShuttingDown() {
+		return true
+	}
+	if c != nil {
+		select {
+		case <-c.stopCh:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// Shutdown 停止后续清扫并等待当轮结束；drained 表示后台清扫循环已彻底退出，
+// err 表示等待超时或关停期发生的真实持久化失败。ctx 到期只停止等待，不取消 DB 事务。
+func (c *ServerTransferClass) Shutdown(ctx context.Context) (drained bool, err error) {
+	if c == nil || c.sweepDone == nil {
+		return true, nil
+	}
+	c.Stop()
+	if err := waitForSingletonShutdown(ctx, c.sweepDone); err != nil {
+		return false, err
+	}
+	c.persistenceErrMu.Lock()
+	count, historical, shutdownErr := c.historicalCount, c.historicalErr, c.shutdownErr
+	c.persistenceErrMu.Unlock()
+	if historical != nil {
+		log.Printf("NEZHA>> Warning: %d historical server transfer persistence failures before shutdown; first: %v", count, historical)
+	}
+	return true, shutdownErr
+}
+
+func isServerTransferPersistenceFailure(err error) bool {
+	// 预期的并发删除不算存储故障；已经结束的转移由状态机返回 nil。
+	return err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, errTransferServerMissing)
+}
+
+func (c *ServerTransferClass) recordPersistenceFailure(err error) {
+	c.persistenceErrMu.Lock()
+	if IsDashboardShuttingDown() {
+		if c.shutdownErr == nil {
+			c.shutdownErr = err
+		}
+	} else {
+		c.historicalCount++
+		if c.historicalErr == nil {
+			c.historicalErr = err
+		}
+	}
+	c.persistenceErrMu.Unlock()
+	log.Printf("NEZHA>> %v", err)
 }
 
 // LookupPending returns the pending transfer for a server if one exists.
@@ -436,38 +539,42 @@ func (c *ServerTransferClass) ClearRevertDelivery(serverID, transferID uint64) {
 // which prunes after defaultRevertDeliveryRecoveryWindow and leaves the
 // agent permanently locked out.
 func (c *ServerTransferClass) MarkRevertDelivered(serverID, transferID uint64) error {
-	now := time.Now()
-	res := DB.Model(&model.ServerTransfer{}).
-		Where("id = ? AND status IN ? AND acked_at IS NULL", transferID, []model.ServerTransferStatus{
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.terminalSecretRecovery[serverID]
+	if t == nil || t.ID != transferID || t.RevertHandshakeSecret == "" {
+		return nil
+	}
+
+	now := DB.NowFunc()
+	res := withoutNewerTransferAck(DB.Model(&model.ServerTransfer{}), serverID, transferID).
+		Where("id = ? AND server_id = ? AND status IN ? AND acked_at IS NULL", transferID, serverID, []model.ServerTransferStatus{
 			model.ServerTransferStatusFailed,
 			model.ServerTransferStatusTimeout,
 			model.ServerTransferStatusCancelled,
-		}).
-		Update("acked_at", &now)
+		}).Update("acked_at", now)
 	if res.Error != nil {
 		return res.Error
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Agent has rotated to the revert secret on disk, so the entire
-	// per-server terminal-recovery slot (covering both forward and revert
-	// kinds for THIS transfer) is now stale. Promote the revert secret
-	// into verifiedHandshakes first so the long-term credential is in
-	// place before we drop the bounded recovery entry.
-	if t, ok := c.terminalSecretRecovery[serverID]; ok && t.ID == transferID && t.RevertHandshakeSecret != "" {
-		c.verifiedHandshakes[serverID] = t.RevertHandshakeSecret
-		t.AckedAt = &now
-		delete(c.terminalSecretRecovery, serverID)
-	}
-	// revertDeliveries is the push queue (drives pushRevertIfOnline); it
-	// can lag terminalSecretRecovery when Register-on-Retry already
-	// dropped the push entry. Clear by id only — a newer transfer's push
-	// entry must survive.
-	if t, ok := c.revertDeliveries[serverID]; ok && t.ID == transferID {
-		delete(c.revertDeliveries, serverID)
+	if res.RowsAffected == 1 {
+		c.publishAcknowledgedCredentialLocked(serverID, transferID, t.RevertHandshakeSecret)
 	}
 	return nil
+}
+
+// publishAcknowledgedCredentialLocked 仅在落盘 ACK 后调用。更新一代仍在传输的
+// Pending 或回滚配置不受影响，已经轮换过去的凭据则不能继续恢复。
+func (c *ServerTransferClass) publishAcknowledgedCredentialLocked(serverID, transferID uint64, secret string) {
+	if secret != "" {
+		c.verifiedHandshakes[serverID] = secret
+	}
+	c.removeUnconfirmedLocked(serverID, func(t *model.ServerTransfer) bool { return t.ID <= transferID })
+	if t := c.terminalSecretRecovery[serverID]; t != nil && t.ID <= transferID {
+		delete(c.terminalSecretRecovery, serverID)
+	}
+	if t := c.revertDeliveries[serverID]; t != nil && t.ID <= transferID {
+		delete(c.revertDeliveries, serverID)
+	}
 }
 
 // LookupByHandshakeSecret returns the Pending transfer whose per-transfer
@@ -633,7 +740,30 @@ func (c *ServerTransferClass) Initiate(tx *gorm.DB, serverID, fromUserID, toUser
 		HandshakeSecret:       handshake,
 		RevertHandshakeSecret: revertHandshake,
 	}
+	// Acquire SQLite's writer reservation before reading the UUID. A deferred
+	// read transaction can otherwise fail while upgrading its lock on concurrent
+	// writers. This first insert is rolled back on every rejected transition.
 	if err := tx.Create(t).Error; err != nil {
+		return nil, err
+	}
+	identity, err := readPersistedServerIdentity(tx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	binding, err := ServerShared.uuidBinding(serverID, identity.UUID)
+	if err != nil {
+		return nil, err
+	}
+	if binding.PendingRestart {
+		return nil, ErrServerUUIDPending
+	}
+	if identity.UserID != fromUserID {
+		return nil, fmt.Errorf("server %d: source ownership changed", serverID)
+	}
+	if err := checkTransferUser(tx, toUserID, "target"); err != nil {
+		return nil, err
+	}
+	if err := checkTransferUser(tx, fromUserID, "source"); err != nil {
 		return nil, err
 	}
 	// RowsAffected==1 is the only signal that a real server row was mutated:
@@ -652,6 +782,21 @@ func (c *ServerTransferClass) Initiate(tx *gorm.DB, serverID, fromUserID, toUser
 	return t, nil
 }
 
+// checkTransferUser 必须在取得 SQLite 写权后调用。DB 查询不持有 UserLock。
+func checkTransferUser(tx *gorm.DB, uid uint64, role string) error {
+	if uid == 0 { // 旧全局 Agent 没有对应的 users 行。
+		return nil
+	}
+	var count int64
+	if err := tx.Model(&model.User{}).Where("id = ?", uid).Count(&count).Error; err != nil {
+		return err
+	}
+	if count != 1 || !IsUserActive(uid) {
+		return fmt.Errorf("%s user %d not found", role, uid)
+	}
+	return nil
+}
+
 // Register makes a freshly-persisted Pending transfer visible to the auth
 // tolerance path. Must be called only after the Initiate transaction has
 // committed, otherwise authorizeAgentForUUID could observe a transfer that
@@ -663,11 +808,30 @@ func (c *ServerTransferClass) Initiate(tx *gorm.DB, serverID, fromUserID, toUser
 // and admits the old AgentSecret on the happy "owner match" path —
 // bypassing the bounded pending-tolerance contract.
 func (c *ServerTransferClass) Register(t *model.ServerTransfer) {
-	// SetUserID uses an atomic write because auth.go reads this hot-path field
-	// concurrently; ServerClass also serializes it with service reports.
-	ServerShared.setUserID(t.ServerID, t.ToUserID)
+	c.register(t)
+}
 
+func (c *ServerTransferClass) register(t *model.ServerTransfer) bool {
+	// 生命周期锁先于 c.mu，且不能在两把锁内访问 DB。这样用户删除撤销
+	// 后的晚发布不会反转节点归属，也不会复活已经清扫的 Pending。
+	servers := ServerShared
+	servers.lockLifecycleWrite()
+	server, exists := servers.Get(t.ServerID)
 	c.mu.Lock()
+	if !exists || server == nil || !IsUserActive(t.ToUserID) {
+		c.mu.Unlock()
+		servers.unlockLifecycleWrite()
+		return false
+	}
+	// 若删除的是来源用户，Pending 已结束，但数据库中的目标归属应保留。
+	server.SetUserID(t.ToUserID)
+	// 仅提交新转移不证明 Agent 已换密，仍须容许它持上一代节点凭据重连。
+	if !IsUserActive(t.FromUserID) || (t.ID != 0 && c.initiating[t.ServerID] == t.ID) {
+		c.mu.Unlock()
+		servers.unlockLifecycleWrite()
+		ServerTransferRevokeStreamsForServer(t.ServerID)
+		return false
+	}
 	c.pending[t.ServerID] = t
 	// Drop only the push queue entry: pushRevertIfOnline must not re-send
 	// the prior rollback now that a new transfer is taking over the agent's
@@ -688,6 +852,7 @@ func (c *ServerTransferClass) Register(t *model.ServerTransfer) {
 	// Cancel/Fail/Timeout leave it in place so the agent stays online while
 	// ownership rolls back.
 	c.mu.Unlock()
+	servers.unlockLifecycleWrite()
 
 	// Ownership has rotated to ToUserID — tear down any IOStream the
 	// previous owner had open against this server so it cannot survive
@@ -695,6 +860,7 @@ func (c *ServerTransferClass) Register(t *model.ServerTransfer) {
 	ServerTransferRevokeStreamsForServer(t.ServerID)
 
 	c.broadcast(t)
+	return true
 }
 
 // InitiateExclusive runs the full create-and-publish flow for a new
@@ -716,15 +882,20 @@ func (c *ServerTransferClass) InitiateExclusive(serverID, fromUserID, toUserID, 
 		return nil, ErrAgentTooOldForTransfer
 	}
 	c.mu.Lock()
+	// 最后一道准入检查与 claim 同处临界区；已准入的事务不读取停机状态。
+	if c.IsStopping() {
+		c.mu.Unlock()
+		return nil, ErrServerTransferStopping
+	}
 	if _, hasPending := c.pending[serverID]; hasPending {
 		c.mu.Unlock()
 		return nil, ErrServerAlreadyTransferring
 	}
-	if c.initiating[serverID] {
+	if _, inFlight := c.initiating[serverID]; inFlight {
 		c.mu.Unlock()
 		return nil, ErrServerAlreadyTransferring
 	}
-	c.initiating[serverID] = true
+	c.initiating[serverID] = 0
 	c.mu.Unlock()
 
 	defer func() {
@@ -746,7 +917,9 @@ func (c *ServerTransferClass) InitiateExclusive(serverID, fromUserID, toUserID, 
 		return nil, err
 	}
 
-	c.Register(created)
+	if !c.register(created) {
+		return nil, fmt.Errorf("server %d: owner or pending transfer was deleted", serverID)
+	}
 	return created, nil
 }
 
@@ -767,10 +940,12 @@ func (c *ServerTransferClass) InitiateExclusive(serverID, fromUserID, toUserID, 
 // MarkTimeout can settle the row between those two steps. The agent treats
 // later ApplyConfig tasks as supersedes (last arrival wins inside the 10s
 // reload window), so a stale push that races past pushRevertIfOnline would
-// commit the rejected secret and lock the agent out. Re-check pending state
-// right before Send to keep the push consistent with the dashboard's
-// authoritative view.
+// commit the rejected secret and lock the agent out. Re-check under the actual
+// RequestTask stream mutex, then record the admission before entering Send.
 func (c *ServerTransferClass) PushIfOnline(t *model.ServerTransfer) {
+	if !c.canPushPendingTransfer(t) {
+		return
+	}
 	s, ok := ServerShared.Get(t.ServerID)
 	if !ok || s == nil {
 		return
@@ -781,13 +956,9 @@ func (c *ServerTransferClass) PushIfOnline(t *model.ServerTransfer) {
 	}
 
 	if !agentSupportsTransfer(s) {
-		if _, err := c.MarkFailed(t.ID, ErrAgentTooOldForTransfer.Error()); err != nil {
-			log.Printf("NEZHA>> ServerTransfer PushIfOnline: MarkFailed for too-old agent %d failed: %v", t.ServerID, err)
+		if _, err := c.MarkFailed(t.ID, ErrAgentTooOldForTransfer.Error()); isServerTransferPersistenceFailure(err) {
+			c.recordPersistenceFailure(fmt.Errorf("persist server transfer %d failure for too-old agent %d: %w", t.ID, t.ServerID, err))
 		}
-		return
-	}
-
-	if current, ok := c.LookupPending(t.ServerID); !ok || current.ID != t.ID {
 		return
 	}
 
@@ -814,10 +985,35 @@ func (c *ServerTransferClass) PushIfOnline(t *model.ServerTransfer) {
 	lock := c.applyConfigSendLock(t.ServerID)
 	lock.Lock()
 	defer lock.Unlock()
-	if current, ok := c.LookupPending(t.ServerID); !ok || current.ID != t.ID {
-		return
+	_ = c.sendApplyConfigTask(s, stream, task, func() bool { return c.claimPushPendingTransfer(t) })
+}
+
+func (c *ServerTransferClass) canPushPendingTransfer(t *model.ServerTransfer) bool {
+	current, ok := c.LookupPending(t.ServerID)
+	return ok && current.ID == t.ID && IsUserActive(t.FromUserID) && IsUserActive(t.ToUserID)
+}
+
+// claimPushPendingTransfer runs with the actual stream send lock already held.
+func (c *ServerTransferClass) claimPushPendingTransfer(t *model.ServerTransfer) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, ok := c.pending[t.ServerID]
+	if !ok || current.ID != t.ID {
+		return false
 	}
-	c.sendApplyConfigTask(s, stream, task)
+	// 校验两方和记录准入共用一次叶子读锁：删除标记不能插在两者之间。
+	UserLock.RLock()
+	defer UserLock.RUnlock()
+	_, sourceActive := activeUserInfoLocked(t.FromUserID)
+	_, targetActive := activeUserInfoLocked(t.ToUserID)
+	if (t.FromUserID != 0 && !sourceActive) || (t.ToUserID != 0 && !targetActive) {
+		return false
+	}
+	if c.dispatchedPending == nil {
+		c.dispatchedPending = make(map[uint64]struct{})
+	}
+	c.dispatchedPending[t.ID] = struct{}{}
+	return true
 }
 
 // OnAgentReconnect is invoked by the gRPC RequestTask handler right after
@@ -908,21 +1104,18 @@ func (c *ServerTransferClass) pushRevertIfOnline(t *model.ServerTransfer) {
 	//       (the agent has provably finished applying the rollback),
 	//   (b) a Retry/Register installing a newer transfer for this server,
 	//   (c) the natural defaultRevertDeliveryRecoveryWindow expiry sweep.
-	_ = c.sendApplyConfigTask(s, stream, task)
+	_ = c.sendApplyConfigTask(s, stream, task, nil)
 }
 
-func (c *ServerTransferClass) sendApplyConfigTask(s *model.Server, stream pb.NezhaService_RequestTaskServer, task *pb.Task) error {
+func (c *ServerTransferClass) sendApplyConfigTask(s *model.Server, stream pb.NezhaService_RequestTaskServer, task *pb.Task, allow func() bool) error {
 	// Keep Send synchronous under the per-server lock. A goroutine+timeout cannot
 	// cancel grpc.ServerStream.Send; returning early would let a stale new-secret
 	// ApplyConfig complete after a cancel/fail revert and overwrite the rollback.
 	//
-	// Route through Server.SendTask so the holder-scoped send mutex is
-	// honoured: cron / MCP CallAgent / MCP fs.transfer dispatch on the same
-	// gRPC stream and would otherwise race grpc-go's one-SendMsg-per-stream
-	// invariant. The captured stream argument is still passed to
-	// ClearTaskStreamIfCurrent so a reconnect mid-Send cannot wipe a newer
-	// published stream when Send fails on the stale one.
-	if err := s.SendTask(task); err != nil {
+	// Cron and other tasks share the same RequestTask mutex. A rejected
+	// admission is not a send error and must not detach that stream.
+	// Keep the captured stream identity for failure cleanup on reconnect.
+	if _, err := s.SendTaskIf(task, allow); err != nil {
 		log.Printf("NEZHA>> ServerTransfer ApplyConfig send failed: serverID=%d transferID=%d: %v", s.ID, task.Id, err)
 		s.ClearTaskStreamIfCurrent(stream)
 		return err
@@ -930,39 +1123,236 @@ func (c *ServerTransferClass) sendApplyConfigTask(s *model.Server, stream pb.Nez
 	return nil
 }
 
-// MarkVerified finalizes a pending transfer after the agent has successfully
-// reconnected under the new owner's secret.
-//
-// Return tuple:
-//   - (t, nil)    — this call transitioned the row to Verified
-//   - (nil, nil)  — idempotent no-op (no pending entry, or a concurrent caller
-//     already settled the row out of Pending so RowsAffected=0)
-//   - (nil, err)  — DB-level failure during the CAS UPDATE; caller MUST log
-//     it or the auth-tolerance window stays open silently for this server
-//
-// The old signature returned (*ServerTransfer, bool) which conflated the
-// idempotent no-op and the DB-error cases, so a broken DB looked identical to
-// "already verified" and operators got no signal. The auth path now logs the
-// error path explicitly; do not collapse the three return shapes back into a
-// bool.
-//
-// The status update is gated by a WHERE clause so concurrent Cancel or
-// timeout sweep cannot race past it: if status is no longer Pending in the
-// DB, the UPDATE affects zero rows and the in-memory state is left alone.
-// MarkVerified atomically transitions a Pending transfer to Verified.
-//
-// Invariant: c.mu is held across the DB CAS, the in-memory pending delete,
-// and the verifiedHandshakes write. Callers reading c.pending under c.mu
-// (auth.go's tolerance window) therefore can never observe a state where
-// the DB row is Verified but c.pending still flags the transfer as Pending —
-// the auth-bypass window that would otherwise let either a stale
-// HandshakeSecret or the old owner's global AgentSecret authenticate
-// between the two updates.
-//
-// Returns verified=true exactly when this call performed the Pending →
-// Verified transition for the supplied (serverID, transferID). All other
-// outcomes (no pending, transfer id mismatch, lost CAS, DB error) return
-// verified=false and the caller (auth) must reject the credential.
+func compareUnconfirmedID(t *model.ServerTransfer, id uint64) int {
+	return cmp.Compare(t.ID, id)
+}
+
+func (c *ServerTransferClass) unconfirmedByIDLocked(serverID, transferID uint64) *model.ServerTransfer {
+	rows := c.unconfirmedDispatched[serverID]
+	if i, ok := slices.BinarySearchFunc(rows, transferID, compareUnconfirmedID); ok {
+		return rows[i]
+	}
+	return nil
+}
+
+func (c *ServerTransferClass) removeUnconfirmedLocked(serverID uint64, discard func(*model.ServerTransfer) bool) {
+	rows := slices.DeleteFunc(c.unconfirmedDispatched[serverID], discard)
+	if len(rows) == 0 {
+		delete(c.unconfirmedDispatched, serverID)
+	} else {
+		c.unconfirmedDispatched[serverID] = rows
+	}
+}
+
+// LookupUnconfirmedDispatched 查找删来源后仍可能送达的节点凭据，但不确认交付。
+func (c *ServerTransferClass) LookupUnconfirmedDispatched(secret string) (*model.ServerTransfer, bool) {
+	if secret == "" {
+		return nil, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cutoff := DB.NowFunc().Add(-defaultRevertDeliveryRecoveryWindow)
+	for _, rows := range c.unconfirmedDispatched {
+		for _, t := range rows {
+			if !t.UpdatedAt.Before(cutoff) && subtle.ConstantTimeCompare([]byte(secret), []byte(t.HandshakeSecret)) == 1 {
+				copy := *t
+				return &copy, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// ConfirmUnconfirmedDispatched 只由已核实节点 UUID 和握手凭据的 RPC 调用。
+func (c *ServerTransferClass) ConfirmUnconfirmedDispatched(serverID, transferID uint64) (bool, *model.ServerTransfer, error) {
+	c.mu.Lock()
+	t := c.unconfirmedByIDLocked(serverID, transferID)
+	if t == nil {
+		c.mu.Unlock()
+		return false, nil, nil
+	}
+	verified, err := c.confirmUnconfirmedDispatchedLocked(t)
+	c.mu.Unlock()
+	if verified != nil {
+		c.broadcast(verified)
+	}
+	return verified != nil, verified, err
+}
+
+func isUnconfirmedDispatched(t *model.ServerTransfer) bool {
+	return t.Status == model.ServerTransferStatusCancelled && t.AckedAt == nil && t.LastError == serverTransferSourceDeletedUnconfirmed
+}
+
+func unconfirmedTransferQuery(db *gorm.DB, serverID, transferID uint64) *gorm.DB {
+	return db.Model(&model.ServerTransfer{}).Where("id = ? AND server_id = ? AND status = ? AND acked_at IS NULL AND last_error = ?",
+		transferID, serverID, model.ServerTransferStatusCancelled, serverTransferSourceDeletedUnconfirmed)
+}
+
+func (c *ServerTransferClass) confirmUnconfirmedDispatchedLocked(t *model.ServerTransfer) (*model.ServerTransfer, error) {
+	if t.HandshakeSecret == "" {
+		c.removeUserTransferLocked(t.ServerID, t.ID)
+		return nil, nil
+	}
+	now := DB.NowFunc()
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 先 CAS 取得写权，再从同一事务读取实际归属。不拿节点生命周期锁或删用户锁。
+		res := withoutNewerTransferAck(unconfirmedTransferQuery(tx, t.ServerID, t.ID), t.ServerID, t.ID).
+			Where("updated_at >= ?", now.Add(-defaultRevertDeliveryRecoveryWindow)).
+			Updates(map[string]any{"status": model.ServerTransferStatusVerified, "acked_at": now, "last_error": "", "updated_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return errUnconfirmedNotEligible
+		}
+		var server model.Server
+		if err := tx.Select("user_id").First(&server, t.ServerID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errUnconfirmedNotEligible
+			}
+			return err
+		}
+		owner := server.GetUserID()
+		if owner != 0 {
+			var count int64
+			if err := tx.Model(&model.User{}).Where("id = ?", owner).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != 1 {
+				return errUnconfirmedNotEligible
+			}
+			UserLock.RLock()
+			_, active := activeUserInfoLocked(owner)
+			_, deleting := deletingUsers[owner]
+			UserLock.RUnlock()
+			if deleting {
+				return errTransferUserDeleting
+			}
+			if !active {
+				return errUnconfirmedNotEligible
+			}
+		}
+		if owner == t.ToUserID {
+			return nil
+		}
+		var links []model.ServerTransfer
+		if err := retainedTransferLinks(tx).Where("server_id = ? AND id > ?", t.ServerID, t.ID).Find(&links).Error; err != nil {
+			return err
+		}
+		var pending model.ServerTransfer
+		if err := tx.Select("id", "from_user_id", "to_user_id").Where("server_id = ? AND id > ? AND status = ?",
+			t.ServerID, t.ID, model.ServerTransferStatusPending).Last(&pending).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if !transferOwnerReachesLive(t.ToUserID, t.ID, owner, links, &pending) {
+			return errUnconfirmedNotEligible
+		}
+		return nil
+	})
+	if errors.Is(err, errTransferUserDeleting) {
+		// 尚未提交的删除可能回滚，不能因此永久丢掉可恢复的凭据。
+		return nil, nil
+	}
+	if errors.Is(err, errUnconfirmedNotEligible) {
+		c.removeUserTransferLocked(t.ServerID, t.ID)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	verified := *t
+	verified.Status, verified.AckedAt, verified.LastError, verified.UpdatedAt = model.ServerTransferStatusVerified, &now, "", now
+	c.removePendingTransferLocked(t.ServerID, t.ID)
+	c.publishAcknowledgedCredentialLocked(t.ServerID, t.ID, t.HandshakeSecret)
+	return &verified, nil
+}
+
+// RejectUnconfirmedDispatched 只接受当前节点流报告的同一转移 ID。
+func (c *ServerTransferClass) RejectUnconfirmedDispatched(serverID, transferID uint64, _ string) error {
+	attempt := func() (*model.ServerTransfer, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		t := c.unconfirmedByIDLocked(serverID, transferID)
+		if t == nil {
+			return nil, nil
+		}
+		return c.rejectUnconfirmedDispatchedLocked(t)
+	}
+	retained, err := attempt()
+	if err != nil {
+		// 第一次写入已结束并释放转移锁，才能等待删用户并重查同一条记录。
+		userDeleteMu.Lock()
+		retained, err = attempt()
+		userDeleteMu.Unlock()
+	}
+	if retained != nil {
+		c.broadcast(retained)
+	}
+	return err
+}
+
+// transferAwaitingRejectionForUserDeletion finds only the transfer that the
+// failure refers to. An unconfirmed row also covers a standalone sweep that
+// finished clearing its deletion mark without removing the source identity.
+func (c *ServerTransferClass) transferAwaitingRejectionForUserDeletion(transferID uint64) *model.ServerTransfer {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, t := range c.pending {
+		if t.ID == transferID && !IsUserActive(t.FromUserID) {
+			return t
+		}
+	}
+	for sid := range c.unconfirmedDispatched {
+		if t := c.unconfirmedByIDLocked(sid, transferID); t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+// rejectPendingDuringUserDeletion orders an explicit failure with deletion
+// after its own SQLite transaction has ended, never while holding a DB lock.
+func (c *ServerTransferClass) rejectPendingDuringUserDeletion(t *model.ServerTransfer, reason string) (*model.ServerTransfer, error) {
+	userDeleteMu.Lock()
+	if IsUserActive(t.FromUserID) {
+		// 删库回滚或独立清扫未移除用户；释放删用户锁后最多重试一次，按实际行状态处理。
+		userDeleteMu.Unlock()
+		return c.revertTransitionAttempt(t.ID, model.ServerTransferStatusFailed, reason, false)
+	}
+	c.mu.Lock()
+	retained, err := c.rejectUnconfirmedDispatchedLocked(t)
+	c.mu.Unlock()
+	userDeleteMu.Unlock()
+	if retained != nil {
+		c.broadcast(retained)
+	}
+	return retained, err
+}
+
+// persistUnconfirmedRejection 只结算对应转移，不触碰内存；调用方可复用已取得的写权。
+func persistUnconfirmedRejection(db *gorm.DB, t *model.ServerTransfer, now time.Time) (*model.ServerTransfer, error) {
+	res := unconfirmedTransferQuery(db, t.ServerID, t.ID).
+		Updates(map[string]any{"last_error": serverTransferSourceDeletedRetained, "updated_at": now})
+	if res.Error != nil || res.RowsAffected != 1 {
+		return nil, res.Error
+	}
+	retained := *t
+	retained.Status, retained.AckedAt, retained.LastError, retained.UpdatedAt = model.ServerTransferStatusCancelled, nil, serverTransferSourceDeletedRetained, now
+	return &retained, nil
+}
+
+func (c *ServerTransferClass) rejectUnconfirmedDispatchedLocked(t *model.ServerTransfer) (*model.ServerTransfer, error) {
+	retained, err := persistUnconfirmedRejection(DB, t, DB.NowFunc())
+	if err == nil {
+		c.removeUserTransferLocked(t.ServerID, t.ID)
+	}
+	return retained, err
+}
+
+// MarkVerified 确认实际带着节点专用凭据重连的 Agent。仅在本调用完成 CAS 时
+// 返回 verified=true；普通终态或竞争失败返回 false，存储错误单独回传。
+// c.mu 跨越 CAS 与内存发布，使已确认的转移不会继续容忍来源用户全局凭据。
+// 如果删来源已提交但内存仍为 Pending，改走未确认凭据的精确 CAS。
 func (c *ServerTransferClass) MarkVerified(serverID, transferID uint64) (verified bool, transfer *model.ServerTransfer, err error) {
 	c.mu.Lock()
 
@@ -984,31 +1374,29 @@ func (c *ServerTransferClass) MarkVerified(serverID, transferID uint64) (verifie
 		return false, nil, res.Error
 	}
 	if res.RowsAffected == 0 {
-		// Concurrent caller settled the row to a terminal status. The
-		// in-memory pending entry is now stale; drop it so the next auth
-		// call cannot read it. Do NOT promote any handshake secret.
-		delete(c.pending, t.ServerID)
+		// 删来源事务可能已提交未确认状态、尚未发布内存槽。只有这次带来 H2
+		// 的 RPC 才能通过精确 CAS 转正；普通取消的凭据仍不能通过验证。
+		if _, dispatched := c.dispatchedPending[t.ID]; dispatched && !IsUserActive(t.FromUserID) {
+			verified, err := c.confirmUnconfirmedDispatchedLocked(t)
+			c.mu.Unlock()
+			if verified != nil {
+				c.broadcast(verified)
+			}
+			return verified != nil, verified, err
+		}
+		c.removePendingTransferLocked(t.ServerID, t.ID)
 		c.mu.Unlock()
 		return false, nil, nil
 	}
-	t.Status = model.ServerTransferStatusVerified
-	t.AckedAt = &now
+	verifiedRow := *t
+	verifiedRow.Status, verifiedRow.AckedAt = model.ServerTransferStatusVerified, &now
 
-	delete(c.pending, t.ServerID)
-	// Promote the handshake secret to this server's long-term credential:
-	// PushIfOnline delivered ONLY HandshakeSecret to the agent, so the
-	// agent's persisted on-disk client_secret is exactly this string and
-	// every future reconnect presents it. Auth's verified-handshake lookup
-	// uses this map to keep accepting the credential after the pending
-	// entry has been removed.
-	if t.HandshakeSecret != "" {
-		c.verifiedHandshakes[t.ServerID] = t.HandshakeSecret
-	}
-	delete(c.terminalSecretRecovery, t.ServerID)
+	c.removePendingTransferLocked(t.ServerID, t.ID)
+	c.publishAcknowledgedCredentialLocked(t.ServerID, t.ID, t.HandshakeSecret)
 	c.mu.Unlock()
 
-	c.broadcast(t)
-	return true, t, nil
+	c.broadcast(&verifiedRow)
+	return true, &verifiedRow, nil
 }
 
 // MarkFailed transitions a pending transfer to Failed with the supplied
@@ -1064,10 +1452,7 @@ func (c *ServerTransferClass) Retry(prev *model.ServerTransfer, initiatorID uint
 	}
 	// This must happen before InitiateExclusive because that call flips ownership
 	// in the DB; if the target user was deleted, we must fail before any mutation.
-	UserLock.RLock()
-	_, ok := UserInfoMap[prev.ToUserID]
-	UserLock.RUnlock()
-	if !ok {
+	if !IsUserActive(prev.ToUserID) {
 		return nil, fmt.Errorf("target user %d not found", prev.ToUserID)
 	}
 	if s.UserID == prev.ToUserID {
@@ -1089,13 +1474,18 @@ func (c *ServerTransferClass) Retry(prev *model.ServerTransfer, initiatorID uint
 // In-memory cleanup runs regardless of whether THIS call performed the
 // transition. The CAS UPDATE can return RowsAffected=0 because a concurrent
 // caller (MarkVerified on the auth path, another revert, the timeout sweep)
-// already settled the row between our tx.First and our UPDATE; in that case
-// the in-memory pending entry is stale and the auth tolerance window for
-// this server has already closed in the DB sense — letting the cache lag
-// would keep accepting the old owner's secret for a server that has moved
-// on. Self-heal by dropping the in-memory entry whenever the DB shows the
-// row as non-Pending.
+// already settled the row before our UPDATE. Self-heal by dropping the
+// in-memory pending entry when the DB shows the row as non-Pending.
 func (c *ServerTransferClass) revertTransition(transferID uint64, newStatus model.ServerTransferStatus, reason string) (*model.ServerTransfer, error) {
+	return c.revertTransitionAttempt(transferID, newStatus, reason, true)
+}
+
+func (c *ServerTransferClass) revertTransitionAttempt(transferID uint64, newStatus model.ServerTransferStatus, reason string, canWaitForDeletion bool) (*model.ServerTransfer, error) {
+	// 记住已观察到的删除：等待写权超时的同时，删库可能恰好回滚并清除标记。
+	var awaitingDeletion *model.ServerTransfer
+	if canWaitForDeletion && newStatus == model.ServerTransferStatusFailed {
+		awaitingDeletion = c.transferAwaitingRejectionForUserDeletion(transferID)
+	}
 	var t model.ServerTransfer
 	// transitionedByThisCall distinguishes "this call performed the CAS"
 	// from "row was already terminal before we got here". Both early-return
@@ -1105,14 +1495,9 @@ func (c *ServerTransferClass) revertTransition(transferID uint64, newStatus mode
 	// back to a possibly-deleted FromUserID (regression pinned by
 	// TestOnUserDeleteCancelsPendingTransfersAwayFromDeletedUser).
 	var transitionedByThisCall bool
+	var rejectedUnconfirmed *model.ServerTransfer
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.First(&t, transferID).Error; err != nil {
-			return err
-		}
-		if t.Status != model.ServerTransferStatusPending {
-			return nil
-		}
-		now := time.Now()
+		now := tx.NowFunc()
 		updates := map[string]any{
 			"status":     newStatus,
 			"updated_at": now,
@@ -1120,18 +1505,28 @@ func (c *ServerTransferClass) revertTransition(transferID uint64, newStatus mode
 		if reason != "" {
 			updates["last_error"] = reason
 		}
+		// 第一条 SQL 直接申请写权，不在另一连接持写锁时先取得读快照再升级。
 		res := tx.Model(&model.ServerTransfer{}).
-			Where("id = ? AND status = ?", t.ID, model.ServerTransferStatusPending).
+			Where("id = ? AND status = ?", transferID, model.ServerTransferStatusPending).
 			Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
+		if err := tx.First(&t, transferID).Error; err != nil {
+			return err
+		}
 		if res.RowsAffected == 0 {
-			// Concurrent caller won the CAS. Re-read so the outer cleanup
-			// observes the authoritative status — otherwise t still holds
-			// the Pending snapshot we read at the top and the self-heal
-			// below would falsely treat the entry as still Pending.
-			return tx.First(&t, transferID).Error
+			if newStatus == model.ServerTransferStatusFailed && isUnconfirmedDispatched(&t) {
+				// 复用 Pending CAS 已取得的 SQLite 写权，不给下一笔删除插入抢锁窗口。
+				var err error
+				rejectedUnconfirmed, err = persistUnconfirmedRejection(tx, &t, now)
+				return err
+			}
+			return nil
+		}
+		if IsUserDeleting(t.FromUserID) || IsUserDeleting(t.ToUserID) {
+			// 删用户已经打标，由其事务决定去留；回滚本次 CAS，不覆盖归属或凭据。
+			return errTransferUserDeleting
 		}
 		// As in Initiate: require RowsAffected==1 so a vanished server row
 		// aborts the revert instead of silently flipping in-memory state to
@@ -1142,17 +1537,40 @@ func (c *ServerTransferClass) revertTransition(transferID uint64, newStatus mode
 		if revertRes.Error != nil {
 			return revertRes.Error
 		}
-		if revertRes.RowsAffected != 1 {
-			return fmt.Errorf("server %d: revert ownership update affected %d rows (want 1) — row likely deleted concurrently", t.ServerID, revertRes.RowsAffected)
+		if revertRes.RowsAffected == 0 {
+			return fmt.Errorf("server %d: revert ownership update affected 0 rows (want 1): %w", t.ServerID, errTransferServerMissing)
 		}
-		t.Status = newStatus
-		t.LastError = reason
-		t.UpdatedAt = now
+		if revertRes.RowsAffected != 1 {
+			return fmt.Errorf("server %d: revert ownership update affected %d rows (want 1)", t.ServerID, revertRes.RowsAffected)
+		}
 		transitionedByThisCall = true
 		return nil
 	})
+	if errors.Is(err, errTransferUserDeleting) {
+		if newStatus != model.ServerTransferStatusFailed {
+			return nil, nil
+		}
+		if canWaitForDeletion {
+			return c.rejectPendingDuringUserDeletion(&t, reason)
+		}
+	}
 	if err != nil {
+		if canWaitForDeletion && newStatus == model.ServerTransferStatusFailed {
+			if awaitingDeletion == nil {
+				awaitingDeletion = c.transferAwaitingRejectionForUserDeletion(transferID)
+			}
+			if awaitingDeletion != nil {
+				return c.rejectPendingDuringUserDeletion(awaitingDeletion, reason)
+			}
+		}
 		return nil, err
+	}
+	if rejectedUnconfirmed != nil {
+		c.mu.Lock()
+		c.removeUserTransferLocked(rejectedUnconfirmed.ServerID, rejectedUnconfirmed.ID)
+		c.mu.Unlock()
+		c.broadcast(rejectedUnconfirmed)
+		return rejectedUnconfirmed, nil
 	}
 
 	// Ordering invariant: when this call actually performed the revert
@@ -1177,8 +1595,11 @@ func (c *ServerTransferClass) revertTransition(transferID uint64, newStatus mode
 	// the cache to t.Status would be the wrong direction anyway.
 	if t.Status != model.ServerTransferStatusPending {
 		c.mu.Lock()
-		if existing, ok := c.pending[t.ServerID]; ok && existing.ID == t.ID {
-			delete(c.pending, t.ServerID)
+		if newStatus != model.ServerTransferStatusFailed && isUnconfirmedDispatched(&t) {
+			// 管理取消/超时不是 Agent 拒绝，不关闭已提交的待确认凭据。
+			c.publishUnconfirmedDispatchedLocked(t)
+		} else {
+			c.removePendingTransferLocked(t.ServerID, t.ID)
 		}
 		c.mu.Unlock()
 	}
@@ -1264,9 +1685,7 @@ func (c *ServerTransferClass) OnServersDeleted(serverIDs []uint64) {
 	c.mu.Lock()
 	for i := range terminated {
 		t := &terminated[i]
-		if existing, ok := c.pending[t.ServerID]; ok && existing.ID == t.ID {
-			delete(c.pending, t.ServerID)
-		}
+		c.removePendingTransferLocked(t.ServerID, t.ID)
 		if existing, ok := c.revertDeliveries[t.ServerID]; ok && existing.ID == t.ID {
 			delete(c.revertDeliveries, t.ServerID)
 		}
@@ -1277,6 +1696,8 @@ func (c *ServerTransferClass) OnServersDeleted(serverIDs []uint64) {
 	// id from inheriting a stale per-transfer credential.
 	for _, sid := range serverIDs {
 		delete(c.terminalSecretRecovery, sid)
+		delete(c.unconfirmedDispatched, sid)
+		delete(c.verifiedHandshakes, sid)
 	}
 	c.mu.Unlock()
 
@@ -1289,87 +1710,206 @@ func (c *ServerTransferClass) OnServersDeleted(serverIDs []uint64) {
 	}
 }
 
-// OnUsersDeleted terminates any Pending transfer whose FromUserID or
-// ToUserID is in userIDs, BEFORE the caller drops the corresponding User
-// rows. revertTransition's Cancel/Fail/Timeout paths blindly write
-// Server.UserID back to FromUserID; if a pending A→B transfer outlives the
-// deletion of A, a later timeout sweep (or any Cancel) would silently
-// resurrect the deleted user as the server's owner. The same hazard exists
-// symmetrically when B is deleted while pending: MarkVerified would promote
-// to a nonexistent ToUserID. Settle the row up-front instead, mirroring
-// OnServersDeleted's CAS + in-memory cleanup pattern.
-//
-// We deliberately do NOT touch model.Server here — the live owner may be
-// a third party (chained transfers) or the surviving counterparty, and the
-// caller's own delete loop (singleton.OnUserDelete) is responsible for any
-// servers still attributed to the deleted user.
+// dispatchedTransfersForUserDeletion snapshots admissions after all deletion
+// marks are set, but before SQLite's writer lock is held. No new send involving
+// those users can be admitted. Terminal DB statuses still win over this set.
+func (c *ServerTransferClass) dispatchedTransfersForUserDeletion(userIDs []uint64) map[uint64]struct{} {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var eligible map[uint64]struct{}
+	for _, t := range c.pending {
+		if _, dispatched := c.dispatchedPending[t.ID]; !dispatched || t.HandshakeSecret == "" ||
+			!slices.Contains(userIDs, t.FromUserID) || slices.Contains(userIDs, t.ToUserID) ||
+			!IsUserActive(t.ToUserID) {
+			continue
+		}
+		if eligible == nil {
+			eligible = make(map[uint64]struct{})
+		}
+		eligible[t.ID] = struct{}{}
+	}
+	return eligible
+}
+
+const transferUserDeletedReason = "user deleted"
+
+func transferHasSurvivingTarget(t model.ServerTransfer, deleting []uint64) bool {
+	return slices.Contains(deleting, t.FromUserID) && !slices.Contains(deleting, t.ToUserID) && IsUserActive(t.ToUserID)
+}
+
+// OnUsersDeleted independently settles transfers for the specified users;
+// the caller owns deletion of the user, server, and other resource rows.
 func (c *ServerTransferClass) OnUsersDeleted(userIDs []uint64) {
 	if len(userIDs) == 0 {
 		return
 	}
+	userDeleteMu.Lock()
+	defer userDeleteMu.Unlock()
+	markUsersDeleting(userIDs)
+	defer clearUsersDeleting(userIDs)
+	dispatched := c.dispatchedTransfersForUserDeletion(userIDs)
+	var settlements userTransferSettlements
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 先用主键写语句取得 SQLite 写权。自动生成的 ID 不会匹配，不改动历史行。
+		if err := tx.Exec("UPDATE server_transfers SET updated_at = updated_at WHERE id = -1").Error; err != nil {
+			return err
+		}
+		var err error
+		settlements, err = settleTransfersForUserDeletion(tx, userIDs, userIDs, nil, dispatched)
+		return err
+	})
+	if err != nil {
+		log.Printf("NEZHA>> ServerTransfer OnUsersDeleted: settle transfers: %v", err)
+		return
+	}
+	c.publishUserTransferSettlements(settlements)
+	c.clearStaleUserTransfers(userIDs)
+}
 
-	const reason = "user deleted"
-	terminated := make([]model.ServerTransfer, 0)
-	var pending []model.ServerTransfer
+// sweepUserTransfers keeps all surviving outbound rows for the user deletion
+// transaction, including transfers whose new credentials have never been sent.
+func (c *ServerTransferClass) sweepUserTransfers(userIDs []uint64) {
+	if len(userIDs) == 0 {
+		return
+	}
+	var pending, cancelled []model.ServerTransfer
 	if err := DB.Where("status = ? AND (from_user_id IN ? OR to_user_id IN ?)",
 		model.ServerTransferStatusPending, userIDs, userIDs).Find(&pending).Error; err != nil {
 		log.Printf("NEZHA>> ServerTransfer OnUsersDeleted: list pending for users %v: %v", userIDs, err)
-		return
-	}
-	now := time.Now()
-	for i := range pending {
-		t := pending[i]
-		res := DB.Model(&model.ServerTransfer{}).
-			Where("id = ? AND status = ?", t.ID, model.ServerTransferStatusPending).
-			Updates(map[string]any{
-				"status":     model.ServerTransferStatusCancelled,
-				"updated_at": now,
-				"last_error": reason,
-			})
-		if res.Error != nil {
-			log.Printf("NEZHA>> ServerTransfer OnUsersDeleted: cancel transfer %d: %v", t.ID, res.Error)
-			continue
+	} else {
+		now := time.Now()
+		for _, t := range pending {
+			if transferHasSurvivingTarget(t, userIDs) {
+				continue
+			}
+			res := DB.Model(&model.ServerTransfer{}).
+				Where("id = ? AND status = ?", t.ID, model.ServerTransferStatusPending).
+				Updates(map[string]any{
+					"status":     model.ServerTransferStatusCancelled,
+					"updated_at": now,
+					"last_error": transferUserDeletedReason,
+				})
+			if res.Error != nil {
+				log.Printf("NEZHA>> ServerTransfer OnUsersDeleted: cancel transfer %d: %v", t.ID, res.Error)
+				continue
+			}
+			if res.RowsAffected == 0 {
+				continue
+			}
+			t.Status, t.UpdatedAt, t.LastError = model.ServerTransferStatusCancelled, now, transferUserDeletedReason
+			cancelled = append(cancelled, t)
 		}
-		if res.RowsAffected == 0 {
-			continue
-		}
-		t.Status = model.ServerTransferStatusCancelled
-		t.LastError = reason
-		t.UpdatedAt = now
-		terminated = append(terminated, t)
 	}
 
-	c.mu.Lock()
-	for i := range terminated {
-		t := &terminated[i]
-		if existing, ok := c.pending[t.ServerID]; ok && existing.ID == t.ID {
-			delete(c.pending, t.ServerID)
-		}
-		if existing, ok := c.revertDeliveries[t.ServerID]; ok && existing.ID == t.ID {
-			delete(c.revertDeliveries, t.ServerID)
-		}
-		if existing, ok := c.terminalSecretRecovery[t.ServerID]; ok && existing.ID == t.ID {
-			delete(c.terminalSecretRecovery, t.ServerID)
-		}
-	}
-	c.mu.Unlock()
-
-	for i := range terminated {
-		c.broadcast(&terminated[i])
+	c.forgetDeletedUserTransfers(cancelled)
+	for i := range cancelled {
+		c.broadcast(&cancelled[i])
 	}
 }
 
-// timeoutSweepLoop is the goroutine started in NewServerTransferClass. It
-// wakes every serverTransferTimeoutTickInterval, snapshots the pending index,
-// and times out anything older than c.timeout.
-func (c *ServerTransferClass) timeoutSweepLoop() {
-	ticker := time.NewTicker(serverTransferTimeoutTickInterval)
+func (c *ServerTransferClass) clearStaleUserTransfers(userIDs []uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 只清已撤销身份关联的残余 Pending，不动存活节点的凭据槽。
+	for sid, t := range c.pending {
+		for _, uid := range userIDs {
+			if (t.FromUserID == uid || t.ToUserID == uid) && !hasUserIdentity(uid) {
+				c.removeUserTransferLocked(sid, t.ID)
+				break
+			}
+		}
+	}
+}
+
+// clearDeletedUserTransferLocked also tombstones an exact ID whose publisher
+// has not released its InitiateExclusive claim yet.
+func (c *ServerTransferClass) clearDeletedUserTransferLocked(t model.ServerTransfer) {
+	if _, inFlight := c.initiating[t.ServerID]; inFlight {
+		c.initiating[t.ServerID] = t.ID
+	}
+	c.removeUserTransferLocked(t.ServerID, t.ID)
+}
+
+// publishUnconfirmedDispatchedLocked moves only the matching Pending. A
+// reconnect or failure racing post-commit publication may have consumed it.
+func (c *ServerTransferClass) publishUnconfirmedDispatchedLocked(t model.ServerTransfer) bool {
+	current, ok := c.pending[t.ServerID]
+	if !ok || current.ID != t.ID {
+		return false
+	}
+	c.clearDeletedUserTransferLocked(t)
+	rows := c.unconfirmedDispatched[t.ServerID]
+	if i, found := slices.BinarySearchFunc(rows, t.ID, compareUnconfirmedID); !found {
+		c.unconfirmedDispatched[t.ServerID] = slices.Insert(rows, i, &t)
+	}
+	return true
+}
+
+func (c *ServerTransferClass) publishUserTransferSettlements(settlements userTransferSettlements) {
+	c.publishUnconfirmedDispatched(settlements.unconfirmed)
+	c.forgetDeletedUserTransfers(settlements.retained)
+	c.forgetDeletedUserTransfers(settlements.removed)
+	for i := range settlements.retained {
+		c.broadcast(&settlements.retained[i])
+	}
+}
+
+func (c *ServerTransferClass) publishUnconfirmedDispatched(rows []model.ServerTransfer) {
+	var published []model.ServerTransfer
+	c.mu.Lock()
+	for _, t := range rows {
+		if c.publishUnconfirmedDispatchedLocked(t) {
+			published = append(published, t)
+		}
+	}
+	c.mu.Unlock()
+	for i := range published {
+		c.broadcast(&published[i])
+	}
+}
+
+// forgetDeletedUserTransfers 由删用户事务提交后调用：记录精确 ID，
+// 已被删除但还没发布的事务不会把 Pending 重新放进缓存。
+func (c *ServerTransferClass) forgetDeletedUserTransfers(rows []model.ServerTransfer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range rows {
+		c.clearDeletedUserTransferLocked(t)
+	}
+}
+
+func (c *ServerTransferClass) removePendingTransferLocked(serverID, transferID uint64) {
+	delete(c.dispatchedPending, transferID)
+	if t, ok := c.pending[serverID]; ok && t.ID == transferID {
+		delete(c.pending, serverID)
+	}
+}
+
+func (c *ServerTransferClass) removeUserTransferLocked(serverID, transferID uint64) {
+	c.removePendingTransferLocked(serverID, transferID)
+	c.removeUnconfirmedLocked(serverID, func(t *model.ServerTransfer) bool { return t.ID == transferID })
+	if t, ok := c.revertDeliveries[serverID]; ok && t.ID == transferID {
+		delete(c.revertDeliveries, serverID)
+	}
+	if t, ok := c.terminalSecretRecovery[serverID]; ok && t.ID == transferID {
+		delete(c.terminalSecretRecovery, serverID)
+	}
+}
+
+// timeoutSweepLoop 在收到 tick 时清扫超过 c.timeout 的待转移记录。
+func (c *ServerTransferClass) timeoutSweepLoop(interval time.Duration) {
+	defer close(c.sweepDone)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
+			// tick 与停止信号同时就绪时，不开启新的一轮。
+			if c.IsStopping() {
+				return
+			}
 			c.sweepTimeouts()
 		}
 	}
@@ -1377,15 +1917,18 @@ func (c *ServerTransferClass) timeoutSweepLoop() {
 
 func (c *ServerTransferClass) sweepTimeouts() {
 	deadline := time.Now().Add(-c.timeout)
-
-	c.mu.RLock()
+	cutoff := DB.NowFunc().Add(-defaultRevertDeliveryRecoveryWindow)
+	c.mu.Lock()
+	for sid := range c.unconfirmedDispatched {
+		c.removeUnconfirmedLocked(sid, func(t *model.ServerTransfer) bool { return t.UpdatedAt.Before(cutoff) })
+	}
 	candidates := make([]uint64, 0, len(c.pending))
 	for _, t := range c.pending {
 		if t.CreatedAt.Before(deadline) {
 			candidates = append(candidates, t.ID)
 		}
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
 	// Fan out per-candidate: MarkTimeout's pushRevertIfOnline does a
 	// synchronous grpc.ServerStream.Send under the per-server
@@ -1396,13 +1939,12 @@ func (c *ServerTransferClass) sweepTimeouts() {
 	// applyConfigSendLocks; cross-server parallelism is safe. We Wait so the
 	// sweep is a synchronous unit, which keeps tests deterministic.
 	var wg sync.WaitGroup
-	wg.Add(len(candidates))
 	for _, id := range candidates {
-		id := id
-		go func() {
-			defer wg.Done()
-			_, _ = c.MarkTimeout(id)
-		}()
+		wg.Go(func() {
+			if _, err := c.MarkTimeout(id); isServerTransferPersistenceFailure(err) {
+				c.recordPersistenceFailure(fmt.Errorf("persist server transfer %d timeout: %w", id, err))
+			}
+		})
 	}
 	wg.Wait()
 }

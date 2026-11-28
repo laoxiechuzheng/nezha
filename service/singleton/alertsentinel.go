@@ -1,6 +1,7 @@
 package singleton
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sync"
@@ -57,12 +58,114 @@ func addCycleTransferStatsInfo(alert *model.AlertRule) {
 	}
 }
 
-// AlertSentinelStart 报警器启动
+var (
+	alertSentinelMu           sync.Mutex
+	alertSentinelStopCh       chan struct{}
+	alertSentinelDoneCh       chan struct{}
+	alertSentinelStartupDelay = 10 * time.Second
+	alertSentinelInterval     = 3 * time.Second
+	alertStatusLockedHook     func() // 测试在取得 AlertsLock.RLock 后暂停本轮评估。
+)
+
+// AlertSentinelStart 加载告警规则并运行可停止的轮询。
 func AlertSentinelStart() {
+	alertSentinelMu.Lock()
+	if alertSentinelStopCh != nil || IsDashboardShuttingDown() {
+		alertSentinelMu.Unlock()
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	alertSentinelStopCh, alertSentinelDoneCh = stop, done
+	alertSentinelMu.Unlock()
+	defer close(done)
+
+	if alertPollingStopped(stop) {
+		return
+	}
+	loadAlertRules()
+	if alertPollingStopped(stop) {
+		return
+	}
+	delay := time.NewTimer(alertSentinelStartupDelay)
+	defer delay.Stop()
+	select {
+	case <-stop:
+		return
+	case <-delay.C:
+		if alertPollingStopped(stop) {
+			return
+		}
+	}
+
+	lastPrint := time.Now()
+	var checkCount uint64
+	ticker := time.NewTicker(alertSentinelInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case startedAt := <-ticker.C:
+			// 同时收到 tick 和停机信号时，不再准入新一轮。
+			if alertPollingStopped(stop) {
+				return
+			}
+			checkStatus()
+			checkCount++
+			if lastPrint.Before(startedAt.Add(-time.Hour)) {
+				if Conf.Debug {
+					log.Printf("NEZHA>> Checking alert rules %d times each hour %v %v", checkCount, startedAt, time.Now())
+				}
+				checkCount = 0
+				lastPrint = startedAt
+			}
+		}
+	}
+}
+
+func alertPollingStopped(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return IsDashboardShuttingDown()
+	}
+}
+
+// StopAlertSentinel 非阻塞停止新的告警规则轮询。
+func StopAlertSentinel() {
+	alertSentinelMu.Lock()
+	defer alertSentinelMu.Unlock()
+	if alertSentinelStopCh == nil {
+		// 也封闭已调度但还未进入 AlertSentinelStart 的 goroutine。
+		alertSentinelStopCh = make(chan struct{})
+	}
+	select {
+	case <-alertSentinelStopCh:
+	default:
+		close(alertSentinelStopCh)
+	}
+}
+
+// ShutdownAlertSentinel 停止新的告警轮询并等待正在执行的本轮检查结束。
+// 若尚未启动直接返回 nil；ctx 到期只结束等待，不取消正在进行的评估。
+func ShutdownAlertSentinel(ctx context.Context) error {
+	StopAlertSentinel()
+	alertSentinelMu.Lock()
+	done := alertSentinelDoneCh
+	alertSentinelMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	return waitForSingletonShutdown(ctx, done)
+}
+
+func loadAlertRules() {
+	AlertsLock.Lock()
+	defer AlertsLock.Unlock()
 	alertsStore = make(map[uint64]map[uint64][][]bool)
 	alertsPrevState = make(map[uint64]map[uint64]uint8)
 	AlertsCycleTransferStatsStore = make(map[uint64]*model.CycleTransferStats)
-	AlertsLock.Lock()
 	if err := DB.Find(&Alerts).Error; err != nil {
 		panic(err)
 	}
@@ -78,23 +181,6 @@ func AlertSentinelStart() {
 			continue
 		}
 		addCycleTransferStatsInfo(alert)
-	}
-	AlertsLock.Unlock()
-
-	time.Sleep(time.Second * 10)
-	lastPrint := time.Now()
-	var checkCount uint64
-	ticker := time.Tick(3 * time.Second) // 3秒钟检查一次
-	for startedAt := range ticker {
-		checkStatus()
-		checkCount++
-		if lastPrint.Before(startedAt.Add(-1 * time.Hour)) {
-			if Conf.Debug {
-				log.Printf("NEZHA>> Checking alert rules %d times each hour %v %v", checkCount, startedAt, time.Now())
-			}
-			checkCount = 0
-			lastPrint = startedAt
-		}
 	}
 }
 
@@ -150,6 +236,9 @@ func ipChangeIncident(alert *model.AlertRule, latest []bool, serverID uint64) (m
 func checkStatus() {
 	AlertsLock.RLock()
 	defer AlertsLock.RUnlock()
+	if alertStatusLockedHook != nil {
+		alertStatusLockedHook()
+	}
 	m := ServerShared.GetList()
 
 	for _, alert := range Alerts {
@@ -202,7 +291,7 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 			// 纯 IP 变更事件：触发故障任务与通知后立即复位为"通过"，不产生 3 秒后的"恢复"通知/恢复任务。
 			if change, ok := ipChangeIncident(alert, points[len(points)-1], server.ID); ok {
 				alertsPrevState[alert.ID][server.ID] = _RuleCheckPass
-				go CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
+				CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
 				go NotificationShared.SendNotification(alert.NotificationGroupID,
 					fmt.Sprintf("[%s] %s, %s => %s", Localizer.T("IP Changed"), server.Name,
 						IPDesensitize(change.Previous), IPDesensitize(change.Current)),
@@ -211,7 +300,7 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 				alertsPrevState[alert.ID][server.ID] = _RuleCheckFail
 				message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Incident"),
 					server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
-				go CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
+				CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
 				go NotificationShared.SendNotification(alert.NotificationGroupID, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), &curServer)
 				// 清除恢复通知的静音缓存
 				NotificationShared.UnMuteNotification(alert.NotificationGroupID, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID))
@@ -222,7 +311,7 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 		if alertsPrevState[alert.ID][server.ID] == _RuleCheckFail {
 			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Resolved"),
 				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
-			go CronShared.SendTriggerTasks(alert.RecoverTriggerTasks, curServer.ID, alert.UserID)
+			CronShared.SendTriggerTasks(alert.RecoverTriggerTasks, curServer.ID, alert.UserID)
 			go NotificationShared.SendNotification(alert.NotificationGroupID, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), &curServer)
 			// 清除失败通知的静音缓存
 			NotificationShared.UnMuteNotification(alert.NotificationGroupID, NotificationMuteLabel.ServerIncident(server.ID, alert.ID))

@@ -2,7 +2,7 @@
   name: "Lumen Admin"
   repository: "https://github.com/laoxiechuzheng/admin-frontend"
   author: "laoxiechuzheng"
-  version: "v3.0.0-lumen.1"
+  version: "v3.0.0-lumen.2"
   is_admin: true
   is_official: true
 # Previous admin UI kept for rollback: set `admin_template: admin-classic-dist`

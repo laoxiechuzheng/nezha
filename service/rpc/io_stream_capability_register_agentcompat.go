@@ -75,7 +75,7 @@ func (s *NezhaHandler) RegisterAgentCompatIOStreamCapability(ctx context.Context
 }
 
 func (s *NezhaHandler) agentCompatCapabilityQuotaAvailableLocked(patID uint64) bool {
-	return s.agentCompatCapabilities.activeByPAT[patID] < agentCompatCapabilityMaxActivePerPAT &&
+	return !s.ioStreamStopping && s.agentCompatCapabilities.activeByPAT[patID] < agentCompatCapabilityMaxActivePerPAT &&
 		len(s.agentCompatCapabilities.active) < agentCompatCapabilityMaxActiveGlobal &&
 		len(s.agentCompatCapabilities.used) < agentCompatCapabilityMaxProcessMints
 }

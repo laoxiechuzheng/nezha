@@ -12,6 +12,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/service/singleton"
@@ -89,7 +91,23 @@ func (a *authHandler) check(ctx context.Context) (uint64, error) {
 			// is rejected.
 			verified, _, err := singleton.ServerTransferShared.MarkVerified(t.ServerID, t.ID)
 			if err != nil {
-				log.Printf("NEZHA>> ServerTransfer MarkVerified(cid=%d) via handshake secret failed: %v", t.ServerID, err)
+				recordTransferAuthPersistenceFailure(fmt.Errorf("ServerTransfer MarkVerified(cid=%d) via handshake secret failed: %w", t.ServerID, err))
+				return 0, status.Error(codes.Unauthenticated, "transfer handshake verification failed")
+			}
+			if verified {
+				model.UnblockIP(singleton.DB, ip, model.BlockIDgRPC)
+				return t.ServerID, nil
+			}
+		}
+		// 来源用户已删时，可能送达的新节点凭据只有在这次真实重连中才会转正。
+		if t, ok := singleton.ServerTransferShared.LookupUnconfirmedDispatched(clientSecret); ok {
+			cid, found := singleton.ServerShared.UUIDToID(clientUUID)
+			if !found || cid != t.ServerID {
+				return 0, status.Error(codes.Unauthenticated, "transfer unconfirmed handshake secret bound to a different server")
+			}
+			verified, _, err := singleton.ServerTransferShared.ConfirmUnconfirmedDispatched(t.ServerID, t.ID)
+			if err != nil {
+				recordTransferAuthPersistenceFailure(fmt.Errorf("ServerTransfer ConfirmUnconfirmedDispatched(server=%d transfer=%d) failed: %w", t.ServerID, t.ID, err))
 				return 0, status.Error(codes.Unauthenticated, "transfer handshake verification failed")
 			}
 			if verified {
@@ -127,7 +145,7 @@ func (a *authHandler) check(ctx context.Context) (uint64, error) {
 			model.UnblockIP(singleton.DB, ip, model.BlockIDgRPC)
 			if kind == singleton.TerminalRecoveryRevert {
 				if err := singleton.ServerTransferShared.MarkRevertDelivered(t.ServerID, t.ID); err != nil {
-					log.Printf("NEZHA>> ServerTransfer MarkRevertDelivered(server=%d transfer=%d) failed: %v", t.ServerID, t.ID, err)
+					recordTransferAuthPersistenceFailure(fmt.Errorf("ServerTransfer MarkRevertDelivered(server=%d transfer=%d) failed: %w", t.ServerID, t.ID, err))
 				}
 			}
 			return t.ServerID, nil
@@ -139,9 +157,8 @@ func (a *authHandler) check(ctx context.Context) (uint64, error) {
 		// restart, etc. — must still match this credential, bound strictly
 		// to (serverID, UUID). The match is constrained to a single server
 		// because the handshake secret was generated per-transfer; it does
-		// not unlock any other agent. A new transfer for the same server
-		// invalidates the entry inside Register, closing this acceptance
-		// window before the next HandshakeSecret takes over.
+		// not unlock any other agent. A later transfer replaces this entry
+		// only after the Agent authenticates with its new node-specific secret.
 		if cid, ok := singleton.ServerTransferShared.LookupServerByVerifiedHandshakeSecret(clientSecret); ok {
 			if uuidCID, found := singleton.ServerShared.UUIDToID(clientUUID); found && uuidCID == cid {
 				model.UnblockIP(singleton.DB, ip, model.BlockIDgRPC)
@@ -153,11 +170,14 @@ func (a *authHandler) check(ctx context.Context) (uint64, error) {
 
 	singleton.UserLock.RLock()
 	userId, ok := singleton.AgentSecretToUserId[clientSecret]
+	singleton.UserLock.RUnlock()
 	if !ok {
-		singleton.UserLock.RUnlock()
 		return 0, agentAuthFailed(ip, status.Error(codes.Unauthenticated, "客户端认证失败"))
 	}
-	singleton.UserLock.RUnlock()
+	if !singleton.IsUserActive(userId) {
+		// 删除期间停用已知凭据，不把合法 Agent 的重连当成爆破。
+		return 0, status.Error(codes.Unauthenticated, "客户端认证失败")
+	}
 
 	model.UnblockIP(singleton.DB, ip, model.BlockIDgRPC)
 
@@ -169,17 +189,55 @@ func (a *authHandler) check(ctx context.Context) (uint64, error) {
 		s := model.Server{UUID: clientUUID, Name: petname.Generate(2, "-"), Common: model.Common{
 			UserID: userId,
 		}}
-		if err := singleton.DB.Create(&s).Error; err != nil {
-			return 0, status.Error(codes.Unauthenticated, err.Error())
+		// A newly staged UUID is already reserved in SQLite but is deliberately
+		// absent from the live index. Do not print it in interpolated SQL or return
+		// SQLite's constraint details when an Agent uses it before activation.
+		db := singleton.DB.WithContext(context.WithoutCancel(ctx)).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+		var createErr error
+		if userId == 0 {
+			createErr = db.Create(&s).Error
+		} else {
+			createErr = db.Transaction(func(tx *gorm.DB) error {
+				// 先取得 SQLite 写锁，再读用户；任何拒绝都会回滚新节点。
+				if err := tx.Create(&s).Error; err != nil {
+					return err
+				}
+				var count int64
+				if err := tx.Model(&model.User{}).Where("id = ?", userId).Count(&count).Error; err != nil {
+					return err
+				}
+				if count != 1 || !singleton.IsUserActive(userId) {
+					return gorm.ErrRecordNotFound
+				}
+				return nil
+			})
+		}
+		if createErr != nil {
+			if !errors.Is(createErr, gorm.ErrRecordNotFound) {
+				log.Printf("NEZHA>> Agent registration could not reserve a server identity: %T", createErr)
+			}
+			return 0, status.Error(codes.Unauthenticated, "agent registration failed")
 		}
 
 		model.InitServer(&s)
-		singleton.ServerShared.Update(&s, clientUUID)
+		if userId == 0 {
+			singleton.ServerShared.Update(&s, clientUUID)
+		} else if !singleton.ServerShared.PublishAgentRegistration(&s) {
+			return 0, status.Error(codes.Unauthenticated, "agent registration failed")
+		}
 
 		clientID = s.ID
 	}
 
 	return clientID, nil
+}
+
+func recordTransferAuthPersistenceFailure(err error) {
+	if handler := NezhaHandlerSingleton; handler != nil {
+		handler.recordPersistenceFailure(err) // 该记录器也会输出原有错误日志。
+		return
+	}
+	log.Printf("NEZHA>> %v", err)
 }
 
 // agentAuthFailed applies the gRPC-scope WAF to a failed credential check:

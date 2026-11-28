@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jinzhu/copier"
 	"github.com/nezhahq/nezha/pkg/tsdb"
 
 	"github.com/nezhahq/nezha/model"
@@ -31,8 +30,15 @@ type NezhaHandler struct {
 	ioStreamGeneration     uint64
 	ioStreamNotify         chan struct{}
 	ioStreamWaitLockedHook func()
+	ioStreamStopping       bool // guarded by ioStreamMutex
+	ioStreamShutdown       func() error
 	// Capability authorization and exact stream deletion share ioStreamMutex to avoid TOCTOU.
 	agentCompatCapabilities agentCompatCapabilityState
+	persistenceMu           sync.Mutex
+	shutdownStarted         bool
+	historicalCount         uint64
+	historicalErr           error // 只保留首个错误及计数，每次失败仍单独记录日志。
+	shutdownErr             error
 }
 
 type serverMetricsWriter func(*tsdb.ServerMetrics) error
@@ -54,6 +60,7 @@ func NewNezhaHandler() *NezhaHandler {
 		ioStreamNotify: make(chan struct{}),
 	}
 	handler.initializeAgentCompatCapabilities()
+	handler.ioStreamShutdown = sync.OnceValue(handler.shutdownIOStreams)
 	return handler
 }
 
@@ -95,6 +102,69 @@ func currentRequestTaskServer(clientID uint64, stream pb.NezhaService_RequestTas
 	return current, nil
 }
 
+func (s *NezhaHandler) recordPersistenceFailure(err error) {
+	s.persistenceMu.Lock()
+	if s.shutdownStarted || singleton.IsDashboardShuttingDown() {
+		if s.shutdownErr == nil {
+			s.shutdownErr = err
+		}
+	} else {
+		s.historicalCount++
+		if s.historicalErr == nil {
+			s.historicalErr = err
+		}
+	}
+	s.persistenceMu.Unlock()
+	log.Printf("NEZHA>> %v", err)
+}
+
+// BeginShutdown 标记之后的持久化失败属于当前排空，不改变 RPC 准入。
+func (s *NezhaHandler) BeginShutdown() {
+	if s == nil {
+		return
+	}
+	s.persistenceMu.Lock()
+	s.shutdownStarted = true
+	s.persistenceMu.Unlock()
+}
+
+// PersistenceError 由进程所有者在 RPC handler 全部结束后读取。
+// 全局和局部均未标记停机时，保留返回首个已记录错误的语义。
+func (s *NezhaHandler) PersistenceError() error {
+	s.persistenceMu.Lock()
+	started := s.shutdownStarted || singleton.IsDashboardShuttingDown()
+	count, historical, shutdownErr := s.historicalCount, s.historicalErr, s.shutdownErr
+	s.persistenceMu.Unlock()
+	if !started {
+		return historical
+	}
+	if historical != nil {
+		log.Printf("NEZHA>> Warning: %d historical RPC persistence failures before shutdown; first: %v", count, historical)
+	}
+	return shutdownErr
+}
+
+func (s *NezhaHandler) recordCronTaskResult(cr *model.Cron, server *model.Server, result *pb.TaskResult) {
+	successful := result.GetSuccessful()
+	// 不继承断线/停机取消：Recv 已交付并通过授权的结果必须先做完写入。
+	executedAt := time.Now().Add(-time.Second * time.Duration(result.GetDelay()))
+	if err := singleton.CronShared.RecordResult(cr.ID, executedAt, successful); err != nil {
+		s.recordPersistenceFailure(fmt.Errorf("persist cron result %d: %w", cr.ID, err))
+	}
+	if successful && !cr.PushSuccessful {
+		return
+	}
+
+	status := "Scheduled Task Executed Failed"
+	if successful {
+		status = "Scheduled Task Executed Successfully"
+	}
+	msg := fmt.Sprintf("[%s] %s, %s\n%s", singleton.Localizer.T(status), cr.Name, server.Name, result.GetData())
+	// 只在需要发通知时快照；网络发送不进入 RPC/存储排空边界。
+	snapshot := server.RuntimeCopy(server.RuntimeSnapshot())
+	go singleton.NotificationShared.SendNotification(cr.NotificationGroupID, msg, "", snapshot)
+}
+
 func (s *NezhaHandler) RequestTask(stream pb.NezhaService_RequestTaskServer) error {
 	var clientID uint64
 	var err error
@@ -132,29 +202,18 @@ func (s *NezhaHandler) RequestTask(stream pb.NezhaService_RequestTaskServer) err
 			cr, _ := singleton.CronShared.Get(result.GetId())
 			// 任务结果 ID 来自 agent，必须确认该 cron 本应派发给当前 reporter。
 			if singleton.CanReportCronResult(cr, server) {
-				// 保存当前服务器状态信息
-				var curServer model.Server
-				copier.Copy(&curServer, server)
-				if cr.PushSuccessful && result.GetSuccessful() {
-					singleton.NotificationShared.SendNotification(cr.NotificationGroupID, fmt.Sprintf("[%s] %s, %s\n%s", singleton.Localizer.T("Scheduled Task Executed Successfully"),
-						cr.Name, server.Name, result.GetData()), "", &curServer)
-				}
-				if !result.GetSuccessful() {
-					singleton.NotificationShared.SendNotification(cr.NotificationGroupID, fmt.Sprintf("[%s] %s, %s\n%s", singleton.Localizer.T("Scheduled Task Executed Failed"),
-						cr.Name, server.Name, result.GetData()), "", &curServer)
-				}
-				singleton.DB.Model(cr).Updates(model.Cron{
-					LastExecutedAt: time.Now().Add(time.Second * -1 * time.Duration(result.GetDelay())),
-					LastResult:     result.GetSuccessful(),
-				})
+				s.recordCronTaskResult(cr, server, result)
 			}
 		case model.TaskTypeReportConfig:
-			if len(server.ConfigCache) < 1 {
-				if !result.GetSuccessful() {
-					server.ConfigCache <- errors.New(result.Data)
-					continue
-				}
-				server.ConfigCache <- result.Data
+			var config any = result.GetData()
+			if !result.GetSuccessful() {
+				config = errors.New(result.GetData())
+			}
+			// 只保留一个未消费结果。先 len 后阻塞发送会与新流的发送竞争，
+			// 在等待方被停机取消后可能永远卡住旧 RPC。
+			select {
+			case server.ConfigCache <- config:
+			default:
 			}
 		case model.TaskTypeServerTransferApply:
 			// Authorization: TaskResult.Id is attacker-controlled. Without
@@ -168,25 +227,28 @@ func (s *NezhaHandler) RequestTask(stream pb.NezhaService_RequestTaskServer) err
 			}
 			pending, ok := singleton.ServerTransferShared.LookupPending(clientID)
 			if !ok || pending.ID != result.GetId() {
-				log.Printf("NEZHA>> ServerTransferApply result ignored: clientID=%d reported transferID=%d but no matching pending transfer", clientID, result.GetId())
+				if !result.GetSuccessful() {
+					if err := singleton.ServerTransferShared.RejectUnconfirmedDispatched(clientID, result.GetId(), result.GetData()); err != nil {
+						s.recordPersistenceFailure(fmt.Errorf("persist rejected unconfirmed transfer %d: %w", result.GetId(), err))
+					}
+				}
 				continue
 			}
 			if result.GetSuccessful() {
 				continue
 			}
 			if _, err := singleton.ServerTransferShared.MarkFailed(result.GetId(), result.GetData()); err != nil {
-				log.Printf("NEZHA>> ServerTransfer MarkFailed(%d) failed: %v", result.GetId(), err)
+				s.recordPersistenceFailure(fmt.Errorf("persist failed transfer %d: %w", result.GetId(), err))
 			}
 		default:
 			if model.IsMCPRPCResult(result.GetType()) {
 				deliverMCPResultFromReporter(result, clientID)
 				continue
 			}
-			if model.IsServiceSentinelNeeded(result.GetType()) {
-				singleton.ServiceSentinelShared.Dispatch(singleton.ReportData{
-					Data:     result,
-					Reporter: clientID,
-				})
+			if model.IsServiceSentinelNeeded(result.GetType()) && !singleton.ServiceSentinelShared.Dispatch(singleton.ReportData{
+				Data: result, Reporter: clientID,
+			}) {
+				return errors.New("service monitor is shutting down")
 			}
 		}
 	}
@@ -250,7 +312,7 @@ func (s *NezhaHandler) ReportSystemState(stream pb.NezhaService_ReportSystemStat
 					Uptime:         innerState.Uptime,
 					GPU:            maxGPU,
 				}); err != nil {
-					log.Printf("NEZHA>> Failed to write server metrics to TSDB: %v", err)
+					s.recordPersistenceFailure(fmt.Errorf("write server %d metrics to TSDB: %w", clientID, err))
 				}
 			}
 			return nil
@@ -289,7 +351,13 @@ func (s *NezhaHandler) onReportSystemInfo(c context.Context, r *pb.Host) (model.
 	 * 当 agent 重启时，bootTime 变大，agent 端会先上报 host 信息，然后上报 state 信息
 	 * 这时可以借助上报顺序的空档，立即记录停机前的数据并重置 Prev* 数据，并由接下来的 state 方法重新赋值
 	 */
-	return server.RuntimeHandle().ApplyHostReport(&host, time.Now(), singleton.PersistTransfer)
+	return server.RuntimeHandle().ApplyHostReport(&host, time.Now(), func(transfer model.Transfer) error {
+		if err := singleton.PersistTransfer(transfer); err != nil {
+			s.recordPersistenceFailure(fmt.Errorf("persist traffic on server %d boot transition: %w", clientID, err))
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *NezhaHandler) ReportSystemInfo(c context.Context, r *pb.Host) (*pb.Receipt, error) {

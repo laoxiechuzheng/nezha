@@ -1,7 +1,10 @@
 package singleton
 
 import (
+	"context"
 	_ "embed"
+	"errors"
+	"fmt"
 	"iter"
 	"log"
 	"maps"
@@ -56,13 +59,21 @@ func InitTimezoneAndCache() error {
 // LoadSingleton 加载子服务并执行
 func LoadSingleton(bus chan<- *model.Service) (err error) {
 	initI18n() // 加载本地化服务
-	initUser() // 加载用户ID绑定表
+	if err := initUser(); err != nil {
+		return err
+	}
 	NATShared = NewNATClass()
 	DDNSShared = NewDDNSClass()
 	NotificationShared = NewNotificationClass()
-	ServerShared = NewServerClass()
+	ServerShared, err = loadServerClass()
+	if err != nil {
+		return err
+	}
+	ServerTransferShared, err = loadServerTransferClass()
+	if err != nil {
+		return err
+	}
 	CronShared = NewCronClass()
-	ServerTransferShared = NewServerTransferClass()
 	// 最后初始化 ServiceSentinel
 	ServiceSentinelShared, err = NewServiceSentinel(bus)
 	return
@@ -111,44 +122,46 @@ func InitDBFromPath(path string) error {
 	return nil
 }
 
-// RecordTransferHourlyUsage 对流量记录进行打点
-func RecordTransferHourlyUsage(servers ...*model.Server) {
+// RecordTransferHourlyUsage 对流量记录进行打点；现有调度不受 HTTP 取消影响。
+func RecordTransferHourlyUsage(servers ...*model.Server) error {
+	return RecordTransferHourlyUsageContext(context.Background(), servers...)
+}
+
+// RecordTransferHourlyUsageContext applies a shared deadline to the final
+// SQLite writes so every busy node does not receive a fresh full timeout.
+func RecordTransferHourlyUsageContext(ctx context.Context, servers ...*model.Server) error {
 	now := time.Now()
-	nowTrimSeconds := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
-
-	var txs []model.Transfer
-	var slist iter.Seq[*model.Server]
-	if len(servers) > 0 {
-		slist = slices.Values(servers)
-	} else {
-		slist = utils.Seq2To1(ServerShared.Range)
+	hour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
+	if len(servers) == 0 {
+		// Snapshot the pointers without retaining the inventory lock during I/O.
+		servers = ServerShared.GetSortedList()
 	}
-
-	for server := range slist {
-		_, _, deltaIn, deltaOut := server.TransferDeltaAndAdvance()
-		tx := model.Transfer{
-			ServerID: server.ID,
-			In:       deltaIn,
-			Out:      deltaOut,
+	var failures []error
+	for _, server := range servers {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(errors.Join(failures...), err)
 		}
-		if tx.In == 0 && tx.Out == 0 {
+		if server == nil {
 			continue
 		}
-		tx.CreatedAt = nowTrimSeconds
-		txs = append(txs, tx)
+		if err := server.RecordTransferDelta(hour, func(delta model.Transfer) error {
+			return persistTransfer(ctx, delta)
+		}); err != nil {
+			failures = append(failures, fmt.Errorf("save traffic metrics for server %d: %w", server.ID, err))
+		}
 	}
-
-	if len(txs) == 0 {
-		return
-	}
-	log.Printf("NEZHA>> Saved traffic metrics to database. Affected %d row(s), Error: %v", len(txs), DB.Create(txs).Error)
+	return errors.Join(failures...)
 }
 
 func PersistTransfer(transfer model.Transfer) error {
+	return persistTransfer(context.Background(), transfer)
+}
+
+func persistTransfer(ctx context.Context, transfer model.Transfer) error {
 	if transfer.In == 0 && transfer.Out == 0 {
 		return nil
 	}
-	return DB.Create(&transfer).Error
+	return DB.WithContext(ctx).Create(&transfer).Error
 }
 
 // CleanMonitorHistory 清理流量记录（TSDB 有自己的保留策略）

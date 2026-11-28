@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 )
@@ -223,6 +224,94 @@ func TestStartStreamReturnsImmediatelyWhenRevoked(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("StartStream did not wake on revoke")
+	}
+}
+
+type shutdownEndpoint struct {
+	lifecycleRWC
+	close func() error
+}
+
+func (s *shutdownEndpoint) Close() error { return s.close() }
+
+func TestIOStreamShutdownSealsBeforeClosingEndpoints(t *testing.T) {
+	handler := NewNezhaHandler()
+	if err := handler.CreateStream("active", 11, 22); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.CreateStreamWithPurpose("waiting", 0, 22, PurposeMCPTransfer); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := handler.GetStream("waiting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := handler.SnapshotIOStreamState()
+	closing, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	closeErr := errors.New("endpoint failure")
+	if err := handler.UserConnected("active", &shutdownEndpoint{close: func() error {
+		// 重入读锁证明不是在注册表锁内关闭。
+		if n := handler.StreamCount(); n != 0 {
+			t.Errorf("close saw %d registered streams", n)
+		}
+		close(closing)
+		<-release
+		return closeErr
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	waiting := make(chan bool, 1)
+	go func() {
+		_, ok := handler.WaitForAgent(t.Context(), "waiting", time.Minute)
+		waiting <- ok
+	}()
+	select {
+	case <-pending.waitStartedCh:
+	case <-time.After(time.Second):
+		t.Fatal("agent waiter did not enter registry wait")
+	}
+	finished := make(chan error, 2)
+	go func() { finished <- handler.ShutdownIOStreams() }()
+	select {
+	case <-closing:
+	case <-time.After(time.Second):
+		t.Fatal("endpoint close did not start")
+	}
+	go func() { finished <- handler.ShutdownIOStreams() }()
+	for _, purpose := range []StreamPurpose{PurposeLegacy, PurposeMCPTransfer, PurposeTerminal, PurposeFileManager, PurposeNAT, 255} {
+		if err := handler.CreateStreamWithPurpose("late", 11, 22, purpose); !errors.Is(err, errIOStreamStopping) {
+			t.Errorf("late purpose %d was not rejected: %v", purpose, err)
+		}
+	}
+	select {
+	case ok := <-waiting:
+		if ok {
+			t.Error("revoked stream became attached")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("revocation did not wake the waiter while another endpoint was closing")
+	}
+	select {
+	case <-finished:
+		t.Fatal("shutdown returned before endpoint close")
+	default:
+	}
+	unblock()
+	for range 2 {
+		select {
+		case err := <-finished:
+			if !errors.Is(err, closeErr) {
+				t.Errorf("lost endpoint error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("concurrent shutdown did not complete")
+		}
+	}
+	if state := handler.SnapshotIOStreamState(); state.Count != 0 || state.Generation != start.Generation+1 {
+		t.Fatalf("shutdown did not publish a single detach: previous=%+v current=%+v", start, state)
 	}
 }
 

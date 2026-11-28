@@ -11,6 +11,7 @@ var (
 	ErrTooManyStreamsForUser   = errors.New("too many concurrent streams for this user")
 	ErrTooManyStreamsForServer = errors.New("too many concurrent streams for this server")
 	ErrStreamAlreadyExists     = errors.New("stream already exists")
+	errIOStreamStopping        = errors.New("dashboard I/O streams are shutting down")
 )
 
 func (s *NezhaHandler) CreateStream(streamId string, creatorUserID uint64, targetServerID uint64) error {
@@ -24,6 +25,9 @@ func (s *NezhaHandler) CreateStreamWithPurpose(streamId string, creatorUserID ui
 }
 
 func (s *NezhaHandler) createStreamLocked(streamId string, creatorUserID uint64, targetServerID uint64, purpose StreamPurpose) error {
+	if s.ioStreamStopping {
+		return errIOStreamStopping
+	}
 	if _, exists := s.ioStreams[streamId]; exists {
 		// Stream IDs identify live relay ownership; never overwrite one or orphan its endpoint.
 		return ErrStreamAlreadyExists

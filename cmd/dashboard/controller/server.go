@@ -98,14 +98,12 @@ func updateServer(c *gin.Context) (any, error) {
 	}
 	s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
 
-	if err := singleton.DB.Save(&s).Error; err != nil {
+	if err := singleton.ServerShared.UpdateServerMetadata(c.Request.Context(), &s); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		}
 		return nil, newGormError("%v", err)
 	}
-
-	rs, _ := singleton.ServerShared.Get(s.ID)
-	s.CopyFromRunningServer(rs)
-	singleton.ServerShared.Update(&s, "")
-
 	return nil, nil
 }
 
@@ -256,11 +254,13 @@ func getServerConfig(c *gin.Context) (string, error) {
 	}
 
 	timeout := time.NewTimer(time.Second * 10)
+	defer timeout.Stop()
 	select {
+	case <-c.Request.Context().Done():
+		return "", singleton.Localizer.ErrorT("operation canceled")
 	case <-timeout.C:
 		return "", singleton.Localizer.ErrorT("operation timeout")
 	case data := <-s.ConfigCache:
-		timeout.Stop()
 		switch data := data.(type) {
 		case string:
 			return data, nil
@@ -347,6 +347,8 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 	return &resp, nil
 }
 
+var errServerTransferBatchInterrupted = errors.New("server transfer batch interrupted: request canceled or dashboard shutting down; started transfers are not rolled back")
+
 // Batch move servers to other user
 // @Summary Batch move servers to other user
 // @Security BearerAuth
@@ -382,10 +384,7 @@ func batchMoveServer(c *gin.Context) ([]model.BatchMoveServerResult, error) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
-	singleton.UserLock.RLock()
-	_, toUserExists := singleton.UserInfoMap[moveForm.ToUser]
-	singleton.UserLock.RUnlock()
-	if !toUserExists {
+	if !singleton.IsUserActive(moveForm.ToUser) {
 		return nil, singleton.Localizer.ErrorT("user id %d does not exist", moveForm.ToUser)
 	}
 
@@ -394,6 +393,10 @@ func batchMoveServer(c *gin.Context) ([]model.BatchMoveServerResult, error) {
 	isAdmin := callerIsAdmin(c)
 
 	for _, sid := range moveForm.Ids {
+		if c.Request.Context().Err() != nil || singleton.IsDashboardShuttingDown() ||
+			(singleton.ServerTransferShared != nil && singleton.ServerTransferShared.IsStopping()) {
+			return results, errServerTransferBatchInterrupted
+		}
 		res := model.BatchMoveServerResult{ServerID: sid}
 
 		srv, ok := singleton.ServerShared.Get(sid)
@@ -448,6 +451,8 @@ func batchMoveServer(c *gin.Context) ([]model.BatchMoveServerResult, error) {
 		created, err := singleton.ServerTransferShared.InitiateExclusive(sid, fromUser, moveForm.ToUser, uid)
 		if err != nil {
 			switch {
+			case errors.Is(err, singleton.ErrServerTransferStopping):
+				return results, errServerTransferBatchInterrupted
 			case errors.Is(err, singleton.ErrServerAlreadyTransferring):
 				res.Status = model.BatchMoveServerResultAlreadyTransferring
 			case errors.Is(err, singleton.ErrAgentTooOldForTransfer):

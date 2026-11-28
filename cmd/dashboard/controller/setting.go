@@ -183,7 +183,6 @@ func resolveSettingEnableMCP(formValue *bool, current bool) bool {
 // @Produce json
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /maintenance [post]
-func runMaintenance(c *gin.Context) (any, error) {
-	singleton.PerformMaintenance()
-	return nil, nil
+func (d *DashboardLifecycle) runMaintenance(_ *gin.Context) (any, error) {
+	return nil, d.WithStorageMaintenance(singleton.PerformMaintenance)
 }

@@ -1,14 +1,20 @@
 package singleton
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 )
@@ -21,6 +27,141 @@ const (
 )
 
 const serviceSentinelLifecycleSuccessMarker = "service-sentinel-stale-report-lifecycle-success"
+
+func TestServiceSentinelShutdownWaitsForRegisteredSendersAndReportsFailure(t *testing.T) {
+	ss := &ServiceSentinel{serviceReportChannel: make(chan ReportData, 1), workerDone: make(chan struct{})}
+	if !ss.Dispatch(ReportData{Reporter: 1}) || !ss.beginReportDispatch() {
+		t.Fatal("running queue rejected an admitted report")
+	}
+	writeError := errors.New("persist service report failed")
+	processed := make(chan uint64, 2)
+	// 用可控制的写入者验证队列边界，不依赖 SQLite 编译模式。
+	go func() {
+		defer close(ss.workerDone)
+		for report := range ss.serviceReportChannel {
+			processed <- report.Reporter
+			if report.Reporter == 2 {
+				ss.recordReportFailure(writeError)
+			}
+		}
+	}()
+	if drained, err := ss.Shutdown(contextWithCanceledParent(t)); drained || !errors.Is(err, context.Canceled) {
+		t.Errorf("shutdown with in-flight sender: drained=%t err=%v", drained, err)
+	}
+	lateAccepted := ss.Dispatch(ReportData{Reporter: 3})
+	// 模拟在停机前通过门禁、但尚未能入队的 RPC。
+	ss.serviceReportChannel <- ReportData{Reporter: 2}
+	ss.reportSenders.Done()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if drained, err := ss.Shutdown(ctx); !drained || !errors.Is(err, writeError) {
+		t.Fatalf("drain result: drained=%t err=%v", drained, err)
+	}
+	if lateAccepted || len(processed) != 2 || <-processed != 1 || <-processed != 2 {
+		t.Fatal("registered reports were not drained in order, or a late report was admitted")
+	}
+}
+
+func TestServiceSentinelShutdownSeparatesHistoryAndWaitsForLateReport(t *testing.T) {
+	for _, failDuringShutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail_during_shutdown=%t", failDuringShutdown), func(t *testing.T) {
+			ss := &ServiceSentinel{serviceReportChannel: make(chan ReportData, 1), workerDone: make(chan struct{})}
+			pending, released := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(released) })
+			defer ss.Close()
+			defer release()
+			var logs bytes.Buffer
+			previousLog := log.Writer()
+			defer log.SetOutput(previousLog)
+			log.SetOutput(&logs)
+
+			historical := errors.New("historical report write failed")
+			current := errors.New("shutdown report write failed")
+			ss.recordReportFailure(historical)
+			go func() {
+				defer close(ss.workerDone)
+				for range ss.serviceReportChannel {
+					close(pending)
+					<-released
+					if failDuringShutdown {
+						ss.recordReportFailure(current)
+					}
+				}
+			}()
+			ss.BeginShutdown()
+			if !ss.Dispatch(ReportData{Reporter: 1}) {
+				t.Fatal("an already admitted RPC could not enqueue its report during shutdown")
+			}
+			awaitCronLifecycleSignal(t, pending, "report did not start")
+			short, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			defer cancel()
+			if drained, err := ss.Shutdown(short); drained || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("blocked report: drained=%t err=%v", drained, err)
+			}
+
+			release()
+			ctx, cancelWait := context.WithTimeout(t.Context(), lifecycleTestTimeout)
+			defer cancelWait()
+			drained, err := ss.Shutdown(ctx)
+			if !drained || (failDuringShutdown && !errors.Is(err, current)) || (!failDuringShutdown && err != nil) {
+				t.Fatalf("final report: drained=%t err=%v", drained, err)
+			}
+			log.SetOutput(previousLog) // 先解除捕获，再读取缓冲，避免并发日志写入。
+			if got := logs.String(); !strings.Contains(got, "historical service report persistence") || !strings.Contains(got, historical.Error()) {
+				t.Fatalf("missing historical warning: %s", got)
+			}
+		})
+	}
+}
+
+func TestServiceSentinelShutdownReportsInFlightSQLiteFailureAfterGlobalCutoff(t *testing.T) {
+	ResetDashboardShutdownForTest()
+	defer ResetDashboardShutdownForTest()
+	ss := newServiceMonitorSecurityHarness(t,
+		&model.Server{Common: model.Common{ID: 1, UserID: 1}, Name: "reporter"},
+	)
+	const serviceID = 10
+	addServiceMonitorSecurityService(t, ss, &model.Service{
+		Common: model.Common{ID: serviceID, UserID: 1}, Name: "persisted monitor", Type: model.TaskTypeTCPPing,
+		Duration: 3600, Cover: model.ServiceCoverIgnoreAll, SkipServers: map[uint64]bool{1: true},
+	})
+	// 让真实报告在 SQLite 写入前暂停；SQLite trigger 在释放后拒绝本次写入。
+	require.NoError(t, DB.Exec(`CREATE TRIGGER fail_history BEFORE INSERT ON service_histories
+		BEGIN SELECT RAISE(ABORT, 'fixture history write failed'); END`).Error)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		unblock()
+		ss.Close()
+	}()
+	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register("test:pause_service_history", func(tx *gorm.DB) {
+		if tx.Statement.Table == "service_histories" {
+			close(entered)
+			<-release
+		}
+	}))
+	require.True(t, ss.Dispatch(serviceMonitorResult(1, serviceID, model.TaskTypeTCPPing, true)))
+	awaitCronLifecycleSignal(t, entered, "authorized report did not reach the SQLite write")
+
+	BeginDashboardShutdown() // 刻意不调用 ss.BeginShutdown，防止两个分界之间漏报。
+	drained, err := ss.Shutdown(contextWithCanceledParent(t))
+	require.False(t, drained)
+	require.ErrorIs(t, err, context.Canceled)
+	unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTestTimeout)
+	defer cancel()
+	drained, err = ss.Shutdown(ctx)
+	require.True(t, drained)
+	require.ErrorContains(t, err, "fixture history write failed")
+	assertNoServiceHistory(t, serviceID, 1)
+}
+
+func contextWithCanceledParent(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
 
 func TestServiceSentinelReporterDeleteWaitsForSynchronousReportProcessing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

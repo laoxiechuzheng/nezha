@@ -456,14 +456,14 @@ func transferDownloadHandler(c *gin.Context) {
 		return
 	}
 
-	_ = singleton.DB.Create(&model.MCPAuditLog{
+	mcpAuditWriteSync(model.MCPAuditLog{
 		UserID:   entry.UserID,
 		TokenID:  entry.TokenID,
 		Tool:     "fs.download",
 		ServerID: entry.ServerID,
 		Outcome:  model.MCPOutcomeOK,
 		IP:       c.GetString(model.CtxKeyRealIPStr),
-	}).Error
+	})
 }
 
 // transferUploadHandler 处理 POST /mcp/upload/:token；body 转发到 agent，
@@ -577,14 +577,14 @@ func transferUploadHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, model.FsWriteResult{Size: int64(final.Size), SHA256: hex.EncodeToString(final.SHA256)})
-	_ = singleton.DB.Create(&model.MCPAuditLog{
+	mcpAuditWriteSync(model.MCPAuditLog{
 		UserID:   entry.UserID,
 		TokenID:  entry.TokenID,
 		Tool:     "fs.upload",
 		ServerID: entry.ServerID,
 		Outcome:  model.MCPOutcomeOK,
 		IP:       c.GetString(model.CtxKeyRealIPStr),
-	}).Error
+	})
 }
 
 // writeTransferFailureAudit 是 fs.upload / fs.download HTTP handler 失败路径

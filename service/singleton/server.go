@@ -2,11 +2,14 @@ package singleton
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"log"
 	"slices"
 	"strings"
 	"sync"
+
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/pkg/utils"
@@ -28,6 +31,18 @@ type ServerClass struct {
 }
 
 func NewServerClass() *ServerClass {
+	sc, err := loadServerClass()
+	if err != nil {
+		panic(err)
+	}
+	return sc
+}
+
+func loadServerClass() (*ServerClass, error) {
+	var servers []model.Server
+	if err := DB.Find(&servers).Error; err != nil {
+		return nil, fmt.Errorf("load server identities: %w", err)
+	}
 	sc := &ServerClass{
 		class: class[uint64, *model.Server]{
 			list: make(map[uint64]*model.Server),
@@ -36,8 +51,6 @@ func NewServerClass() *ServerClass {
 		ddnsDispatcher: newDDNSDispatcher(defaultDDNSConcurrency, nil, nil),
 	}
 
-	var servers []model.Server
-	DB.Find(&servers)
 	for i := range servers {
 		innerS := &servers[i]
 		model.InitServer(innerS)
@@ -50,7 +63,7 @@ func NewServerClass() *ServerClass {
 	model.AllServerIDsLookup = sc.allServerIDs
 	model.OwnerIsAdminLookup = ownerIsAdmin
 
-	return sc
+	return sc, nil
 }
 
 func (c *ServerClass) lockLifecycleRead() {
@@ -130,7 +143,46 @@ func ownerIsAdmin(ownerUID uint64) bool {
 func (c *ServerClass) Update(s *model.Server, uuid string) {
 	c.lockLifecycleWrite()
 	defer c.unlockLifecycleWrite()
+	c.updateLocked(s, uuid)
+}
 
+// UpdateServerMetadata saves an existing row without writing its identity or
+// owner back from the earlier authorization read. Publish the running UUID, not
+// the possibly staged value in SQLite. Transfer can change the owner in SQLite
+// before publishing it in memory, so use the original owner in the DB guard and
+// keep the current runtime owner until transfer finishes publishing.
+func (c *ServerClass) UpdateServerMetadata(ctx context.Context, s *model.Server) error {
+	c.lockLifecycleWrite()
+	defer c.unlockLifecycleWrite()
+
+	running, ok := c.Get(s.ID)
+	if !ok || running == nil {
+		return gorm.ErrRecordNotFound
+	}
+	now := DB.NowFunc()
+	// 已通过授权及库存校验，关停取消不得中断本地 SQLite 写入。
+	result := DB.WithContext(context.WithoutCancel(ctx)).Model(&model.Server{}).
+		Where("id = ? AND user_id = ?", s.ID, s.GetUserID()).
+		Updates(map[string]any{
+			"name": s.Name, "display_index": s.DisplayIndex, "note": s.Note, "public_note": s.PublicNote,
+			"hide_for_guest": s.HideForGuest, "enable_d_dns": s.EnableDDNS, "updated_at": now,
+			"ddns_profiles_raw": s.DDNSProfilesRaw, "override_ddns_domains_raw": s.OverrideDDNSDomainsRaw,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	s.UpdatedAt = now
+	s.UUID = running.UUID
+	s.SetUserID(running.GetUserID())
+	s.CopyFromRunningServer(running)
+	c.updateLocked(s, "")
+	return nil
+}
+
+func (c *ServerClass) updateLocked(s *model.Server, uuid string) {
 	if c.ddnsDispatcher != nil {
 		c.ddnsDispatcher.cancelServer(s.ID)
 	}

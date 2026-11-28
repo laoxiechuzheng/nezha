@@ -125,4 +125,13 @@
 //	GET    /api/v1/api-tokens
 //	POST   /api/v1/api-tokens
 //	DELETE /api/v1/api-tokens/{id}
+//
+// Panel maintenance is additionally restricted to administrator cookie sessions.
+// Writes require the signed CSRF header; PATs and bearer/query JWTs cannot use
+// the per-server UUID or dashboard lifecycle routes.
+//
+//	GET    /api/v1/server/{id}/uuid
+//	POST   /api/v1/server/{id}/uuid
+//	GET    /api/v1/dashboard/runtime
+//	POST   /api/v1/dashboard/restart
 package controller

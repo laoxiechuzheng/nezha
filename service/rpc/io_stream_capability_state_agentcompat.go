@@ -50,6 +50,12 @@ func (s *NezhaHandler) initializeAgentCompatCapabilities() {
 	}
 }
 
+func (s *NezhaHandler) clearAgentCompatCapabilitiesLocked() {
+	for token, registration := range s.agentCompatCapabilities.active {
+		s.removeAgentCompatCapabilityLocked(token, registration)
+	}
+}
+
 func (s *NezhaHandler) setAgentCompatCapabilityTokenSourceForTest(source func([]byte) error) {
 	s.ioStreamMutex.Lock()
 	defer s.ioStreamMutex.Unlock()

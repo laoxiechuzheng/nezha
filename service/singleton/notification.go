@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -161,10 +162,11 @@ func (c *NotificationClass) Delete(idList []uint64) {
 }
 
 func (c *NotificationClass) DeleteGroup(gids []uint64) {
-	c.listMu.Lock()
-	defer c.listMu.Unlock()
+	// 与 UpdateGroup 一样，先取组锁，再取通知配置锁。
 	c.groupMu.Lock()
 	defer c.groupMu.Unlock()
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
 
 	for _, gid := range gids {
 		delete(c.groupList, gid)
@@ -198,11 +200,21 @@ func (c *NotificationClass) UnMuteNotification(notificationGroupID uint64, muteL
 	Cache.Delete(fullMuteLabel)
 }
 
+func (c *NotificationClass) notificationRecipients(groupID uint64) (string, []*model.Notification) {
+	c.groupMu.RLock()
+	defer c.groupMu.RUnlock()
+	c.listMu.RLock()
+	defer c.listMu.RUnlock()
+	// Update 替换配置指针而非原地更新；网络发送只读本次快照。
+	return c.groupList[groupID], slices.Collect(maps.Values(c.groupToIDList[groupID]))
+}
+
 // SendNotification 向指定的通知方式组的所有通知方式发送通知
 func (c *NotificationClass) SendNotification(notificationGroupID uint64, desc string, muteLabel string, ext ...*model.Server) {
+	group, recipients := c.notificationRecipients(notificationGroupID)
 	if muteLabel != "" {
 		// 将通知方式组名称加入静音标志
-		muteLabel := NotificationMuteLabel.AppendNotificationGroupName(muteLabel, c.GetGroupName(notificationGroupID))
+		muteLabel := NotificationMuteLabel.AppendNotificationGroupName(muteLabel, group)
 		// 通知防骚扰策略
 		var flag bool
 		if cacheN, has := Cache.Get(muteLabel); has {
@@ -234,13 +246,11 @@ func (c *NotificationClass) SendNotification(notificationGroupID uint64, desc st
 			return
 		}
 	}
-	// 向该通知方式组的所有通知方式发出通知
-	c.listMu.RLock()
-	defer c.listMu.RUnlock()
-	for _, n := range c.groupToIDList[notificationGroupID] {
+	// HTTP I/O 不持有配置锁，不能把发送超时传播给增删组或清除静音。
+	for _, n := range recipients {
 		log.Printf("NEZHA>> Try to notify %s", n.Name)
 	}
-	for _, n := range c.groupToIDList[notificationGroupID] {
+	for _, n := range recipients {
 		ns := model.NotificationServerBundle{
 			Notification: n,
 			Server:       nil,

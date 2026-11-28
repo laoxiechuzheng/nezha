@@ -82,7 +82,7 @@ func createCron(c *gin.Context) (uint64, error) {
 
 	var err error
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronShared.CronTrigger(&cr)); err != nil {
 			return 0, err
 		}
 	}
@@ -159,7 +159,7 @@ func updateCron(c *gin.Context) (any, error) {
 
 	// 对于计划任务类型，需要更新CronJob
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronShared.CronTrigger(&cr)); err != nil {
 			return nil, err
 		}
 	}
@@ -207,8 +207,7 @@ func manualTriggerCron(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
-	singleton.ManualTrigger(cr)
-	return nil, nil
+	return nil, singleton.ManualTrigger(cr)
 }
 
 // Batch delete schedule tasks

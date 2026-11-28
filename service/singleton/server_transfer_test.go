@@ -1,11 +1,9 @@
 package singleton
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
-	"log"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,42 +48,67 @@ func (f *fakeTaskStream) sendCount() int {
 	return len(f.sent)
 }
 
-// setupTransferFixture wires up an in-memory DB, ServerShared, and a fresh
-// ServerTransferClass with the timeout sweeper stopped (each test that needs
-// timeout behavior overrides c.timeout and calls c.sweepTimeouts directly).
+// setupTransferFixture 提供内存数据库，使用长清扫间隔让测试手动控制清扫。
 func setupTransferFixture(t *testing.T) (*ServerTransferClass, func()) {
+	t.Helper()
+	// 独立的 :memory: 连接会各自创建数据库，因此只允许一个连接。
+	return setupTransferFixtureWithSQLite(t, ":memory:", 1)
+}
+
+func setupTransferFixtureWithSQLite(t *testing.T, dsn string, maxConns int) (*ServerTransferClass, func()) {
 	t.Helper()
 	originalDB := DB
 	originalServerShared := ServerShared
 	originalServerTransfer := ServerTransferShared
-	originalUserInfoMap := UserInfoMap
+	UserLock.Lock()
+	originalUsers, originalSecrets := UserInfoMap, AgentSecretToUserId
+	UserInfoMap, AgentSecretToUserId = make(map[uint64]model.UserInfo), make(map[string]uint64)
+	UserLock.Unlock()
+	t.Cleanup(func() {
+		UserLock.Lock()
+		UserInfoMap, AgentSecretToUserId = originalUsers, originalSecrets
+		UserLock.Unlock()
+	})
 
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
-	// Pin the connection pool to 1: ":memory:" creates a NEW database per
-	// connection, so a concurrent goroutine that the pool routes to a fresh
-	// connection sees an empty DB ("no such table"). Tests using
-	// sweepTimeouts's per-server fan-out goroutines hit this.
-	if sqlDB, errInner := db.DB(); errInner == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
-	require.NoError(t, db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(maxConns)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}, &model.User{}))
 	DB = db
 
 	ServerShared = NewServerClass()
-	UserInfoMap = make(map[uint64]model.UserInfo)
 
-	c := NewServerTransferClass()
+	c, err := loadServerTransferClassWithSweepInterval(time.Hour)
+	require.NoError(t, err)
 	ServerTransferShared = c
 
 	cleanup := func() {
-		c.Stop()
+		_, _ = c.Shutdown(context.Background())
 		DB = originalDB
 		ServerShared = originalServerShared
 		ServerTransferShared = originalServerTransfer
-		UserInfoMap = originalUserInfoMap
 	}
 	return c, cleanup
+}
+
+// seedTransferUser 同步测试用户的存储与索引，保留测试专设的凭据。
+func seedTransferUser(t *testing.T, uid uint64) {
+	t.Helper()
+	if uid == 0 {
+		return
+	}
+	info, exists := activeUserInfo(uid)
+	user := &model.User{Common: model.Common{ID: uid}, Username: fmt.Sprintf("fixture-user-%d", uid), Role: model.RoleMember}
+	if exists {
+		user.Role, user.AgentSecret = info.Role, info.AgentSecret
+	}
+	require.NoError(t, DB.FirstOrCreate(user, "id = ?", uid).Error)
+	if !exists {
+		OnUserUpdate(user)
+	}
 }
 
 func seedServerForTransfer(t *testing.T, id, userID uint64) {
@@ -104,6 +127,8 @@ func seedServerForTransfer(t *testing.T, id, userID uint64) {
 // Initiate, commit, then Register. Tests use it to set up a Pending transfer.
 func initiateAndRegister(t *testing.T, c *ServerTransferClass, serverID, fromUserID, toUserID, initiatorID uint64) *model.ServerTransfer {
 	t.Helper()
+	seedTransferUser(t, fromUserID)
+	seedTransferUser(t, toUserID)
 	var created *model.ServerTransfer
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
@@ -261,6 +286,545 @@ func TestServerTransferTimeoutRevertsOwnership(t *testing.T) {
 	require.Equal(t, uint64(100), s.UserID, "Timeout must revert Server.UserID to FromUserID")
 }
 
+func TestServerTransferShutdownDrainsInFlightSweep(t *testing.T) {
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	seedServerForTransfer(t, 1, 100)
+	seedServerForTransfer(t, 2, 300)
+	first := initiateAndRegister(t, c, 1, 100, 200, 1)
+	second := initiateAndRegister(t, c, 2, 300, 400, 1)
+	expired := time.Now().Add(-48 * time.Hour)
+	// GORM 的 created_at 仅允许创建时写入；直接为测试库准备过期记录。
+	res := DB.Exec("UPDATE server_transfers SET created_at = ? WHERE id = ?", expired, first.ID)
+	require.NoError(t, res.Error)
+	require.EqualValues(t, 1, res.RowsAffected)
+
+	// 将第一轮清扫阻塞在状态更新事务内。
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	blockFirst := sync.OnceFunc(func() {
+		close(entered)
+		<-release
+	})
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:block_transfer_timeout", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*model.ServerTransfer); ok {
+			blockFirst()
+		}
+	}))
+
+	sweeper, err := loadServerTransferClassWithSweepInterval(5 * time.Millisecond)
+	require.NoError(t, err)
+	defer func() {
+		unblock()
+		_, _ = sweeper.Shutdown(context.Background())
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the transfer sweep did not enter the timeout transaction")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	drained, err := sweeper.Shutdown(ctx)
+	require.False(t, drained)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case <-sweeper.sweepDone:
+		t.Fatal("the sweep exited before the transaction was released")
+	default:
+	}
+
+	// 第一轮已读取候选列表；第二条记录只能由后续 tick 清理。
+	sweeper.mu.Lock()
+	pending, exists := sweeper.pending[second.ServerID]
+	if exists {
+		pending.CreatedAt = expired
+	}
+	sweeper.mu.Unlock()
+	require.True(t, exists)
+	unblock()
+
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelWait()
+	drained, err = sweeper.Shutdown(waitCtx)
+	require.True(t, drained)
+	require.NoError(t, err)
+	drained, err = sweeper.Shutdown(ctx)
+	require.True(t, drained, "completion takes priority over the expired context")
+	require.NoError(t, err)
+	var savedFirst, savedSecond model.ServerTransfer
+	require.NoError(t, DB.First(&savedFirst, first.ID).Error)
+	require.NoError(t, DB.First(&savedSecond, second.ID).Error)
+	require.Equal(t, model.ServerTransferStatusTimeout, savedFirst.Status)
+	require.Equal(t, model.ServerTransferStatusPending, savedSecond.Status)
+	var server model.Server
+	require.NoError(t, DB.First(&server, first.ServerID).Error)
+	require.Equal(t, first.FromUserID, server.GetUserID())
+}
+
+func TestServerTransferShutdownReportsInFlightSQLiteSweepFailure(t *testing.T) {
+	ResetDashboardShutdownForTest()
+	defer ResetDashboardShutdownForTest()
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	seedServerForTransfer(t, 1, 100)
+	pending := initiateAndRegister(t, c, 1, 100, 200, 1)
+	expired := time.Now().Add(-48 * time.Hour)
+	require.NoError(t, DB.Exec("UPDATE server_transfers SET created_at = ? WHERE id = ?", expired, pending.ID).Error)
+	require.NoError(t, DB.Exec(`CREATE TRIGGER fail_timeout BEFORE UPDATE ON server_transfers
+		BEGIN SELECT RAISE(ABORT, 'fixture timeout write failed'); END`).Error)
+
+	// 一次平时的真实失败不能黏住未来的停机。
+	c.mu.Lock()
+	pending.CreatedAt = expired
+	c.mu.Unlock()
+	c.sweepTimeouts()
+	require.EqualValues(t, 1, c.historicalCount)
+	drained, err := c.Shutdown(t.Context())
+	require.True(t, drained)
+	require.NoError(t, err)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	blockFirst := sync.OnceFunc(func() {
+		close(entered)
+		<-release
+	})
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:pause_timeout_write", func(tx *gorm.DB) {
+		if tx.Statement.Table == "server_transfers" {
+			blockFirst()
+		}
+	}))
+	sweeper, err := loadServerTransferClassWithSweepInterval(5 * time.Millisecond)
+	require.NoError(t, err)
+	defer func() {
+		unblock()
+		_, _ = sweeper.Shutdown(context.Background())
+	}()
+	awaitCronLifecycleSignal(t, entered, "transfer sweep never reached the timeout write")
+	BeginDashboardShutdown()
+	drained, err = sweeper.Shutdown(contextWithCanceledParent(t))
+	require.False(t, drained)
+	require.ErrorIs(t, err, context.Canceled)
+	unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTestTimeout)
+	defer cancel()
+	drained, err = sweeper.Shutdown(ctx)
+	require.True(t, drained)
+	require.ErrorContains(t, err, "fixture timeout write failed")
+	var saved model.ServerTransfer
+	require.NoError(t, DB.First(&saved, pending.ID).Error)
+	require.Equal(t, model.ServerTransferStatusPending, saved.Status)
+}
+
+func TestServerTransferShutdownSweepIgnoresConcurrentTerminalOrDeletedTransfer(t *testing.T) {
+	ResetDashboardShutdownForTest()
+	defer ResetDashboardShutdownForTest()
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	for id := uint64(1); id <= 3; id++ {
+		seedServerForTransfer(t, id, 100)
+		pending := initiateAndRegister(t, c, id, 100, 200, 1)
+		c.mu.Lock()
+		pending.CreatedAt = time.Now().Add(-48 * time.Hour)
+		c.mu.Unlock()
+		switch id {
+		case 1:
+			require.NoError(t, DB.Model(&model.ServerTransfer{}).Where("id = ?", pending.ID).Update("status", model.ServerTransferStatusVerified).Error)
+		case 2:
+			require.NoError(t, DB.Delete(&model.ServerTransfer{}, pending.ID).Error)
+		case 3:
+			require.NoError(t, DB.Delete(&model.Server{}, id).Error)
+		}
+	}
+	BeginDashboardShutdown()
+	c.sweepTimeouts() // 模拟已准入的扫尾候选，被并发状态变化抢先处理。
+	drained, err := c.Shutdown(t.Context())
+	require.True(t, drained)
+	require.NoError(t, err)
+	require.Zero(t, c.historicalCount)
+}
+
+func TestServerTransferPushIfOnlineReportsOnlyShutdownPersistenceFailures(t *testing.T) {
+	for _, scenario := range []string{"sqlite error", "terminal", "deleted transfer", "deleted server"} {
+		t.Run(scenario, func(t *testing.T) {
+			ResetDashboardShutdownForTest()
+			defer ResetDashboardShutdownForTest()
+			c, cleanup := setupTransferFixture(t)
+			defer cleanup()
+			seedServerForTransfer(t, 1, 100)
+			transfer := initiateAndRegister(t, c, 1, 100, 200, 1)
+			s, ok := ServerShared.Get(1)
+			require.True(t, ok)
+			stream := newFakeTaskStream()
+			s.SetTaskStream(stream)
+			require.True(t, s.SetHost(&model.Host{Version: "v1.17.0"}))
+			switch scenario {
+			case "sqlite error":
+				require.NoError(t, DB.Exec(`CREATE TRIGGER fail_old_agent BEFORE UPDATE ON server_transfers
+					BEGIN SELECT RAISE(ABORT, 'fixture old agent write failed'); END`).Error)
+				c.PushIfOnline(transfer)
+				require.EqualValues(t, 1, c.historicalCount)
+			case "terminal":
+				require.NoError(t, DB.Model(&model.ServerTransfer{}).Where("id = ?", transfer.ID).
+					Update("status", model.ServerTransferStatusVerified).Error)
+			case "deleted transfer":
+				require.NoError(t, DB.Delete(&model.ServerTransfer{}, transfer.ID).Error)
+			case "deleted server":
+				require.NoError(t, DB.Delete(&model.Server{}, transfer.ServerID).Error)
+			}
+			BeginDashboardShutdown()
+			c.PushIfOnline(transfer)
+			drained, err := c.Shutdown(t.Context())
+			require.True(t, drained)
+			if scenario == "sqlite error" {
+				require.ErrorContains(t, err, "fixture old agent write failed")
+				var row model.ServerTransfer
+				require.NoError(t, DB.First(&row, transfer.ID).Error)
+				require.Equal(t, model.ServerTransferStatusPending, row.Status)
+			} else {
+				require.NoError(t, err)
+				require.Zero(t, c.historicalCount)
+			}
+			require.Zero(t, stream.sendCount())
+		})
+	}
+}
+
+func TestServerTransferInitiateRollsBackWhenTargetMissingFromSQLite(t *testing.T) {
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	seedServerForTransfer(t, 1, 100)
+	seedTransferUser(t, 100)
+	seedTransferUser(t, 200)
+	require.True(t, IsUserActive(200))
+	require.NoError(t, DB.Delete(&model.User{}, 200).Error)
+
+	created, err := c.InitiateExclusive(1, 100, 200, 1)
+	require.ErrorContains(t, err, "target user 200 not found")
+	require.Nil(t, created)
+	require.False(t, c.HasPending(1))
+	var count int64
+	require.NoError(t, DB.Model(&model.ServerTransfer{}).Count(&count).Error)
+	require.Zero(t, count)
+	var persisted model.Server
+	require.NoError(t, DB.First(&persisted, 1).Error)
+	require.EqualValues(t, 100, persisted.GetUserID())
+}
+
+func TestServerTransferInitiateRollsBackWhenSourceMissing(t *testing.T) {
+	for _, missing := range []string{"database", "index"} {
+		t.Run(missing, func(t *testing.T) {
+			c, cleanup := setupTransferFixture(t)
+			defer cleanup()
+			const source, target = uint64(100), uint64(200)
+			seedServerForTransfer(t, 1, source)
+			seedTransferUser(t, source)
+			seedTransferUser(t, target)
+			if missing == "database" {
+				require.NoError(t, DB.Delete(&model.User{}, source).Error)
+				require.True(t, IsUserActive(source))
+			} else {
+				UserLock.Lock()
+				delete(UserInfoMap, source)
+				UserLock.Unlock()
+				require.NoError(t, DB.First(&model.User{}, source).Error)
+			}
+
+			created, err := c.InitiateExclusive(1, source, target, target)
+			require.ErrorContains(t, err, "source user 100 not found")
+			require.Nil(t, created)
+			require.False(t, c.HasPending(1))
+			var count int64
+			require.NoError(t, DB.Model(&model.ServerTransfer{}).Count(&count).Error)
+			require.Zero(t, count)
+			var persisted model.Server
+			require.NoError(t, DB.First(&persisted, 1).Error)
+			require.Equal(t, source, persisted.GetUserID())
+		})
+	}
+}
+
+func TestServerTransferLegacyGlobalOwnerCanInitiateAndPush(t *testing.T) {
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	const target uint64 = 200
+	seedServerForTransfer(t, 1, 0)
+	seedTransferUser(t, target)
+	var userCount int64
+	require.NoError(t, DB.Model(&model.User{}).Count(&userCount).Error)
+	require.EqualValues(t, 1, userCount, "legacy owner must not require a users row")
+
+	tr, err := c.InitiateExclusive(1, 0, target, target)
+	require.NoError(t, err)
+	require.Zero(t, tr.FromUserID)
+	server, ok := ServerShared.Get(1)
+	require.True(t, ok)
+	require.Equal(t, target, server.GetUserID())
+	stream := newFakeTaskStream()
+	server.SetTaskStream(stream)
+	c.PushIfOnline(tr)
+	require.Equal(t, 1, stream.sendCount())
+	require.EqualValues(t, model.TaskTypeServerTransferApply, stream.sent[0].Type)
+}
+
+func TestServerTransferTerminalTransitionsReleaseDispatchedPending(t *testing.T) {
+	for _, transition := range []string{"verified", "cancelled", "failed", "timeout", "server deleted"} {
+		t.Run(transition, func(t *testing.T) {
+			c, cleanup := setupTransferFixture(t)
+			defer cleanup()
+			seedServerForTransfer(t, 1, 100)
+			tr := initiateAndRegister(t, c, 1, 100, 200, 1)
+			server, ok := ServerShared.Get(tr.ServerID)
+			require.True(t, ok)
+			stream := newFakeTaskStream()
+			server.SetTaskStream(stream)
+			c.PushIfOnline(tr)
+			require.Equal(t, 1, stream.sendCount())
+			require.Contains(t, c.dispatchedTransfersForUserDeletion([]uint64{tr.FromUserID}), tr.ID)
+
+			switch transition {
+			case "verified":
+				changed, _, err := c.MarkVerified(tr.ServerID, tr.ID)
+				require.NoError(t, err)
+				require.True(t, changed)
+			case "cancelled":
+				_, err := c.Cancel(tr.ID)
+				require.NoError(t, err)
+			case "failed":
+				_, err := c.MarkFailed(tr.ID, "fixture failure")
+				require.NoError(t, err)
+			case "timeout":
+				_, err := c.MarkTimeout(tr.ID)
+				require.NoError(t, err)
+			case "server deleted":
+				require.NoError(t, DB.Delete(&model.Server{}, tr.ServerID).Error)
+				c.OnServersDeleted([]uint64{tr.ServerID})
+			}
+			require.False(t, c.HasPending(tr.ServerID))
+			c.mu.RLock()
+			_, remains := c.dispatchedPending[tr.ID]
+			c.mu.RUnlock()
+			require.False(t, remains, "settled transfers must not retain their send admission")
+		})
+	}
+}
+
+func TestServerTransferRebuildsAcknowledgedRollbackAcrossRetainedLinks(t *testing.T) {
+	transfers, cleanup := setupOnUserDeleteFixture(t)
+	defer cleanup()
+	const sid, ownerA, ownerB, ownerC, ownerD, ownerE = uint64(1), uint64(100), uint64(200), uint64(300), uint64(400), uint64(500)
+	seedServerForTransfer(t, sid, ownerA)
+	old := initiateAndRegister(t, transfers, sid, ownerA, ownerB, ownerA)
+	_, err := transfers.Cancel(old.ID)
+	require.NoError(t, err)
+	require.NoError(t, transfers.MarkRevertDelivered(sid, old.ID))
+	firstLink := initiateAndRegister(t, transfers, sid, ownerA, ownerC, ownerB)
+	require.NoError(t, OnUserDelete([]uint64{ownerA}, fmt.Errorf))
+	lastLink := initiateAndRegister(t, transfers, sid, ownerC, ownerD, ownerB)
+	server, ok := ServerShared.Get(sid)
+	require.True(t, ok)
+	server.SetTaskStream(newFakeTaskStream())
+	transfers.PushIfOnline(lastLink)
+	require.NoError(t, OnUserDelete([]uint64{ownerC}, fmt.Errorf))
+	_, ok = transfers.LookupUnconfirmedDispatched(lastLink.HandshakeSecret)
+	require.True(t, ok)
+
+	newer := initiateAndRegister(t, transfers, sid, ownerD, ownerE, ownerB)
+	_, ok = transfers.LookupUnconfirmedDispatched(lastLink.HandshakeSecret)
+	require.True(t, ok, "registration alone does not retire a possibly delivered credential")
+	assertCredentials := func(svc *ServerTransferClass, latestSecret string, wantUnconfirmed bool) {
+		t.Helper()
+		id, ok := svc.LookupServerByVerifiedHandshakeSecret(latestSecret)
+		require.True(t, ok, "acknowledged rollback must follow every retained ownership link")
+		require.Equal(t, sid, id)
+		for _, tr := range []*model.ServerTransfer{firstLink, lastLink} {
+			_, ok := svc.LookupUnconfirmedDispatched(tr.HandshakeSecret)
+			require.Equal(t, wantUnconfirmed && tr.ID == lastLink.ID, ok)
+			_, _, ok = svc.LookupByTerminalSecretRecovery(tr.RevertHandshakeSecret)
+			require.False(t, ok, "source-deletion links are never rollback deliveries")
+		}
+		if latestSecret != old.RevertHandshakeSecret {
+			_, ok := svc.LookupServerByVerifiedHandshakeSecret(old.RevertHandshakeSecret)
+			require.False(t, ok)
+		}
+	}
+	assertReload := func(owner uint64, latestSecret string, wantUnconfirmed bool) {
+		t.Helper()
+		reloaded := NewServerTransferClass()
+		defer func() { _, _ = reloaded.Shutdown(context.Background()) }()
+		assertUserDeleteTransferSurvivor(t, sid, owner)
+		assertCredentials(transfers, latestSecret, wantUnconfirmed)
+		assertCredentials(reloaded, latestSecret, wantUnconfirmed)
+	}
+	assertReload(ownerE, old.RevertHandshakeSecret, true) // 既有 ACK → 两条衔接 → 更新的 Pending。
+	_, err = transfers.Cancel(newer.ID)
+	require.NoError(t, err)
+	assertReload(ownerD, old.RevertHandshakeSecret, true) // 取消也不证明 Agent 已换密。
+	require.NoError(t, transfers.MarkRevertDelivered(sid, newer.ID))
+	assertReload(ownerD, newer.RevertHandshakeSecret, false)
+}
+
+func TestServerTransferSettlesOnlyTheMatchingUnconfirmedGeneration(t *testing.T) {
+	for _, action := range []string{"confirm older", "reject newer"} {
+		t.Run(action, func(t *testing.T) {
+			transfers, cleanup := setupOnUserDeleteFixture(t)
+			defer cleanup()
+			const sid, ownerA, ownerB, ownerC, ownerD = uint64(1), uint64(100), uint64(200), uint64(300), uint64(400)
+			seedServerForTransfer(t, sid, ownerA)
+			first := initiateAndRegister(t, transfers, sid, ownerA, ownerB, ownerA)
+			verified, _, err := transfers.MarkVerified(sid, first.ID)
+			require.NoError(t, err)
+			require.True(t, verified)
+			server, ok := ServerShared.Get(sid)
+			require.True(t, ok)
+			stream := newFakeTaskStream()
+			server.SetTaskStream(stream)
+			second := initiateAndRegister(t, transfers, sid, ownerB, ownerC, ownerB)
+			transfers.PushIfOnline(second)
+			require.NoError(t, OnUserDelete([]uint64{ownerB}, fmt.Errorf))
+			third := initiateAndRegister(t, transfers, sid, ownerC, ownerD, ownerC)
+			transfers.PushIfOnline(third)
+			require.NoError(t, OnUserDelete([]uint64{ownerC}, fmt.Errorf))
+			require.Equal(t, 2, stream.sendCount())
+			require.False(t, IsUserActive(ownerC), "the older delivery's direct target is gone")
+			assertCredentials := func(svc *ServerTransferClass, wantH2, wantH3 bool, confirmedSecret string) {
+				t.Helper()
+				_, ok := svc.LookupUnconfirmedDispatched(second.HandshakeSecret)
+				require.Equal(t, wantH2, ok)
+				_, ok = svc.LookupUnconfirmedDispatched(third.HandshakeSecret)
+				require.Equal(t, wantH3, ok)
+				if confirmedSecret != "" {
+					id, ok := svc.LookupServerByVerifiedHandshakeSecret(confirmedSecret)
+					require.True(t, ok)
+					require.Equal(t, sid, id)
+				}
+			}
+			assertRunningAndRebuilt := func(wantH2, wantH3 bool, confirmedSecret string) {
+				t.Helper()
+				reloaded := NewServerTransferClass()
+				defer func() { _, _ = reloaded.Shutdown(context.Background()) }()
+				assertCredentials(transfers, wantH2, wantH3, confirmedSecret)
+				assertCredentials(reloaded, wantH2, wantH3, confirmedSecret)
+			}
+			assertRunningAndRebuilt(true, true, first.HandshakeSecret)
+			if action == "confirm older" {
+				verified, _, err := transfers.ConfirmUnconfirmedDispatched(sid, second.ID)
+				require.NoError(t, err)
+				require.True(t, verified, "H2 follows the retained link from its deleted target to the live owner")
+				assertRunningAndRebuilt(false, true, second.HandshakeSecret)
+				verified, _, err = transfers.ConfirmUnconfirmedDispatched(sid, third.ID)
+				require.NoError(t, err)
+				require.True(t, verified)
+				assertRunningAndRebuilt(false, false, third.HandshakeSecret)
+			} else {
+				require.NoError(t, transfers.RejectUnconfirmedDispatched(sid, third.ID, "fixture rejection"))
+				assertRunningAndRebuilt(true, false, first.HandshakeSecret)
+				verified, _, err := transfers.ConfirmUnconfirmedDispatched(sid, second.ID)
+				require.NoError(t, err)
+				require.True(t, verified, "retained ownership links outlive rejected credentials")
+				assertRunningAndRebuilt(false, false, second.HandshakeSecret)
+			}
+			assertUserDeleteTransferSurvivor(t, sid, ownerD)
+		})
+	}
+}
+
+func TestServerTransferStandaloneUserSweepPreservesDeliveryState(t *testing.T) {
+	transfers, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	seedServerForTransfer(t, 1, 100)
+	seedServerForTransfer(t, 2, 100)
+	old := initiateAndRegister(t, transfers, 1, 100, 200, 100)
+	verified, _, err := transfers.MarkVerified(1, old.ID)
+	require.NoError(t, err)
+	require.True(t, verified)
+	sent := initiateAndRegister(t, transfers, 1, 200, 300, 200)
+	unsent := initiateAndRegister(t, transfers, 2, 100, 300, 100)
+	server, ok := ServerShared.Get(1)
+	require.True(t, ok)
+	stream := newFakeTaskStream()
+	server.SetTaskStream(stream)
+	transfers.PushIfOnline(sent)
+	require.Equal(t, 1, stream.sendCount())
+
+	transfers.OnUsersDeleted([]uint64{100, 200})
+	for _, tc := range []struct {
+		transfer    *model.ServerTransfer
+		reason      string
+		unconfirmed bool
+	}{
+		{sent, serverTransferSourceDeletedUnconfirmed, true},
+		{unsent, serverTransferSourceDeletedRetained, false},
+	} {
+		var row model.ServerTransfer
+		require.NoError(t, DB.First(&row, tc.transfer.ID).Error)
+		require.Equal(t, model.ServerTransferStatusCancelled, row.Status)
+		require.Equal(t, tc.reason, row.LastError)
+		require.Nil(t, row.AckedAt)
+		require.False(t, transfers.HasPending(row.ServerID))
+		_, ok := transfers.LookupUnconfirmedDispatched(tc.transfer.HandshakeSecret)
+		require.Equal(t, tc.unconfirmed, ok)
+	}
+	id, ok := transfers.LookupServerByVerifiedHandshakeSecret(old.HandshakeSecret)
+	require.True(t, ok)
+	require.EqualValues(t, 1, id)
+	require.NoError(t, DB.First(&model.User{}, 200).Error, "the transfer-only sweep does not delete users")
+}
+
+func TestServerTransferUnconfirmedExpiryRetainsPreviousCredential(t *testing.T) {
+	transfers, cleanup := setupOnUserDeleteFixture(t)
+	defer cleanup()
+	seedServerForTransfer(t, 1, 100)
+	old := initiateAndRegister(t, transfers, 1, 100, 200, 100)
+	verified, _, err := transfers.MarkVerified(1, old.ID)
+	require.NoError(t, err)
+	require.True(t, verified)
+	current := initiateAndRegister(t, transfers, 1, 200, 300, 200)
+	server, ok := ServerShared.Get(1)
+	require.True(t, ok)
+	server.SetTaskStream(newFakeTaskStream())
+	transfers.PushIfOnline(current)
+	require.NoError(t, OnUserDelete([]uint64{200}, fmt.Errorf))
+	stale := time.Now().Add(-defaultRevertDeliveryRecoveryWindow - time.Hour)
+	require.NoError(t, DB.Model(&model.ServerTransfer{}).Where("id = ?", current.ID).UpdateColumn("updated_at", stale).Error)
+	// 模拟持久化快照及当前索引都老化，分别核对惰性过期和启动过滤。
+	_, ok = transfers.LookupUnconfirmedDispatched(current.HandshakeSecret)
+	require.True(t, ok)
+	transfers.mu.Lock()
+	entry := *transfers.unconfirmedDispatched[1][0]
+	entry.UpdatedAt = stale
+	transfers.unconfirmedDispatched[1][0] = &entry
+	transfers.mu.Unlock()
+	reloaded := NewServerTransferClass()
+	defer func() { _, _ = reloaded.Shutdown(context.Background()) }()
+	for _, svc := range []*ServerTransferClass{transfers, reloaded} {
+		_, ok := svc.LookupUnconfirmedDispatched(current.HandshakeSecret)
+		require.False(t, ok)
+		verified, _, err := svc.ConfirmUnconfirmedDispatched(1, current.ID)
+		require.NoError(t, err)
+		require.False(t, verified)
+		id, ok := svc.LookupServerByVerifiedHandshakeSecret(old.HandshakeSecret)
+		require.True(t, ok, "expiration only closes the uncertain secret, not the ownership link")
+		require.EqualValues(t, 1, id)
+	}
+}
+
+func TestServerTransferShutdownWithoutSweeper(t *testing.T) {
+	var absent *ServerTransferClass
+	absent.Stop()
+	drained, err := absent.Shutdown(t.Context())
+	require.True(t, drained)
+	require.NoError(t, err)
+	var zero ServerTransferClass
+	zero.Stop()
+	drained, err = zero.Shutdown(t.Context())
+	require.True(t, drained)
+	require.NoError(t, err)
+}
+
 // Cancel after MarkVerified must be a no-op. The CAS guard (WHERE status =
 // Pending) is the only thing preventing the auth-tolerance path and the
 // timeout sweeper from racing past each other in production.
@@ -415,6 +979,7 @@ func TestServerTransferRetryDoesNotEnforceFromUserIDMatch(t *testing.T) {
 
 	// Ownership drifts to user 300 (e.g. via an out-of-band transfer or admin
 	// override). The historical "from=100" no longer matches the live owner.
+	seedTransferUser(t, 300)
 	require.NoError(t, DB.Model(&model.Server{}).Where("id = ?", uint64(1)).Update("user_id", uint64(300)).Error)
 	if s, ok := ServerShared.Get(1); ok {
 		s.SetUserID(300)
@@ -490,6 +1055,8 @@ func TestServerTransferInitiateExclusiveSerializesConcurrentCallers(t *testing.T
 	defer cleanup()
 	seedServerForTransfer(t, 1, 100)
 
+	seedTransferUser(t, 100)
+	seedTransferUser(t, 200)
 	const callers = 32
 	var (
 		started   sync.WaitGroup
@@ -550,6 +1117,9 @@ func TestServerTransferInitiateExclusiveReleasesClaimOnFailure(t *testing.T) {
 	// the release path for both the conflict and the post-terminal recovery.
 	seedServerForTransfer(t, 1, 100)
 
+	seedTransferUser(t, 100)
+	seedTransferUser(t, 200)
+	seedTransferUser(t, 300)
 	first, err := c.InitiateExclusive(1, 100, 200, 1)
 	require.NoError(t, err)
 	require.NotNil(t, first)
@@ -970,44 +1540,30 @@ func TestServerTransferMarkVerifiedNoOpReturnsNilError(t *testing.T) {
 	require.Nil(t, transfer)
 }
 
-// NewServerTransferClass must surface DB load failures via the standard logger
-// so operators see the failure. The original implementation discarded the
-// error from DB.Where(...).Find(&pending); a corrupted schema or transient
-// query failure on startup would silently leave the in-memory pending index
-// empty, evaporating the auth-tolerance window for every in-flight transfer
-// without any operator-visible signal. This test pins the contract: the error
-// must be logged with a NEZHA prefix.
-func TestNewServerTransferClassLogsDBLoadError(t *testing.T) {
-	originalDB := DB
-	originalServerShared := ServerShared
-	originalServerTransfer := ServerTransferShared
-	defer func() {
-		DB = originalDB
-		ServerShared = originalServerShared
-		ServerTransferShared = originalServerTransfer
-	}()
+// Startup reports an identity load error instead of serving with an empty index.
+func TestServerTransferStartupRejectsDBLoadError(t *testing.T) {
+	originalDB, originalServerShared := DB, ServerShared
+	t.Cleanup(func() { DB, ServerShared = originalDB, originalServerShared })
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
 	DB = db
-	ServerShared = NewServerClass()
 
-	// Don't migrate ServerTransfer — the Find below will fail with
-	// "no such table", which is the same failure shape a corrupted DB
-	// would surface in production.
+	servers, err := loadServerClass()
+	require.ErrorContains(t, err, "load server identities")
+	require.Nil(t, servers)
 
-	var buf bytes.Buffer
-	originalOutput := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(originalOutput)
-
-	c := NewServerTransferClass()
-	defer c.Stop()
-
-	logged := buf.String()
-	require.True(t,
-		strings.Contains(logged, "NEZHA") && strings.Contains(logged, "transfer"),
-		"NewServerTransferClass must log DB load failures so operators notice; got %q", logged)
+	// With a healthy server table but no transfer table, the transfer load
+	// itself must fail before it can publish an empty credential index.
+	require.NoError(t, db.AutoMigrate(&model.Server{}))
+	ServerShared, err = loadServerClass()
+	require.NoError(t, err)
+	transfers, err := loadServerTransferClass()
+	require.ErrorContains(t, err, "load pending transfers")
+	require.Nil(t, transfers)
 }
 
 // revertTransition's self-heal step previously deleted c.pending[t.ServerID]
@@ -1285,6 +1841,7 @@ func TestServerTransferInitiateAbortsWhenServerRowMissing(t *testing.T) {
 	defer cleanup()
 
 	const ghostServerID uint64 = 4242
+	seedTransferUser(t, 200)
 
 	var created *model.ServerTransfer
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -1550,6 +2107,30 @@ func TestNewServerTransferClassPrefersNewerRollbackCredentialOverOlderVerified(t
 	_, h1StillAccepted := c2.LookupServerByVerifiedHandshakeSecret(h1)
 	require.False(t, h1StillAccepted,
 		"the stale H1 from an earlier Verified row must NOT be accepted after a newer rollback has been acked — the agent no longer holds it")
+}
+
+func TestServerTransferRebuildIgnoresAcknowledgedRowsWithoutCredentials(t *testing.T) {
+	c, cleanup := setupTransferFixture(t)
+	defer cleanup()
+	const sid, ownerA, ownerB, ownerC = uint64(1), uint64(100), uint64(200), uint64(300)
+	seedServerForTransfer(t, sid, ownerA)
+	confirmed := initiateAndRegister(t, c, sid, ownerA, ownerB, ownerA)
+	verified, _, err := c.MarkVerified(sid, confirmed.ID)
+	require.NoError(t, err)
+	require.True(t, verified)
+
+	// 旧库可能有 ACK 状态但没有对应类型的凭据；两种空值都不能遮住有效代际。
+	for _, status := range []model.ServerTransferStatus{model.ServerTransferStatusVerified, model.ServerTransferStatusCancelled} {
+		now := DB.NowFunc()
+		row := model.ServerTransfer{ServerID: sid, FromUserID: ownerB, ToUserID: ownerC, Status: status, AckedAt: &now}
+		require.NoError(t, DB.Create(&row).Error)
+		require.Greater(t, row.ID, confirmed.ID)
+	}
+	reloaded := NewServerTransferClass()
+	defer func() { _, _ = reloaded.Shutdown(context.Background()) }()
+	id, ok := reloaded.LookupServerByVerifiedHandshakeSecret(confirmed.HandshakeSecret)
+	require.True(t, ok, "an empty historical ACK is not a valid credential generation")
+	require.Equal(t, sid, id)
 }
 
 func hasRevertDeliveryFor(c *ServerTransferClass, serverID, transferID uint64) bool {

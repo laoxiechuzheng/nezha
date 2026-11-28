@@ -147,6 +147,12 @@ func CallAgent(ctx context.Context, serverID uint64, taskType uint64, params any
 	if killSwitch() || entry.cancelled.Load() {
 		return nil, ErrMCPDisabled
 	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ErrAgentTimeout
+		}
+		return nil, err
+	}
 
 	if err := server.SendTask(&pb.Task{
 		Id:   taskID,

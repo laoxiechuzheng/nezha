@@ -26,7 +26,7 @@ import (
 	"github.com/nezhahq/nezha/service/singleton"
 )
 
-func ServeWeb(frontendDist fs.FS) http.Handler {
+func ServeWeb(frontendDist fs.FS, lifecycle *DashboardLifecycle) http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	// gin's ClientIP trusts X-Forwarded-For/X-Real-IP from any peer by
@@ -48,7 +48,7 @@ func ServeWeb(frontendDist fs.FS) http.Handler {
 	r.Use(waf.Waf)
 	r.Use(recordPath)
 
-	routers(r, frontendDist)
+	routers(r, frontendDist, lifecycle)
 
 	kickoffTransferGC()
 
@@ -75,7 +75,7 @@ func accessLogFormatter(p gin.LogFormatterParams) string {
 	)
 }
 
-func routers(r *gin.Engine, frontendDist fs.FS) {
+func routers(r *gin.Engine, frontendDist fs.FS, lifecycle *DashboardLifecycle) {
 	authMiddleware, err := jwt.New(initParams())
 	if err != nil {
 		log.Fatal("JWT Error:" + err.Error())
@@ -216,7 +216,8 @@ func routers(r *gin.Engine, frontendDist fs.FS) {
 	auth.GET("/online-user", restScopeMiddleware(model.ScopeAdminAll), pAdminHandler(listOnlineUser))
 	auth.POST("/online-user/batch-block", restScopeMiddleware(model.ScopeAdminAll), adminHandler(batchBlockOnlineUser))
 	auth.PATCH("/setting", restScopeMiddleware(model.ScopeAdminAll), adminHandler(updateConfig))
-	auth.POST("/maintenance", restScopeMiddleware(model.ScopeAdminAll), adminHandler(runMaintenance))
+	auth.POST("/maintenance", restScopeMiddleware(model.ScopeAdminAll), adminHandler(lifecycle.runMaintenance))
+	mountDashboardMaintenance(auth, lifecycle)
 
 	r.NoRoute(fallbackToFrontend(frontendDist))
 }

@@ -2,6 +2,7 @@ package singleton
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"iter"
 	"log"
@@ -109,21 +110,23 @@ type ServiceSentinel struct {
 	monthlyStatusLock sync.Mutex
 	monthlyStatus     map[uint64]*serviceResponseItem
 
-	// closeOnce + workerWG together let Close() wait for the worker goroutine
-	// to fully exit. Without this, a test that swaps ServiceSentinelShared back
-	// to its original value in t.Cleanup races against the still-running
-	// worker, which keeps reading globals like Conf/CronShared/NotificationShared.
-	// Production never calls Close() 鈥?the process exits while the worker is
-	// still running and that is fine 鈥?but tests must drain the worker before
-	// restoring globals.
-	closeOnce sync.Once
-	workerWG  sync.WaitGroup
+	// 封闭新发送者与计入已有发送者使用同一把锁；worker 排空后才发布持久化结果。
+	reportMu        sync.Mutex
+	reportStopping  bool
+	reportSenders   sync.WaitGroup
+	closeOnce       sync.Once
+	workerDone      chan struct{}
+	shutdownStarted bool // 由 reportMu 保护；与报告准入封闭是两个阶段。
+	historicalCount uint64
+	historicalErr   error // 只保留首个错误及计数，每次失败仍单独记录日志。
+	shutdownErr     error
 }
 
 // NewServiceSentinel 鍒涘缓鏈嶅姟鐩戞帶鍣?
 func NewServiceSentinel(serviceSentinelDispatchBus chan<- *model.Service) (*ServiceSentinel, error) {
 	ss := &ServiceSentinel{
 		serviceReportChannel:     make(chan ReportData, 200),
+		workerDone:               make(chan struct{}),
 		serviceStatusToday:       make(map[uint64]*_TodayStatsOfService),
 		serviceCurrentStatusData: make(map[uint64]*serviceTaskStatus),
 		serviceResponseDataStore: make(map[uint64]serviceResponseData),
@@ -149,22 +152,12 @@ func NewServiceSentinel(serviceSentinelDispatchBus chan<- *model.Service) (*Serv
 	ss.loadTodayStats(today)
 
 	// 鍚姩鏈嶅姟鐩戞帶鍣?
-	ss.workerWG.Add(1)
-	go func() {
-		defer ss.workerWG.Done()
-		ss.worker()
-	}()
+	go ss.worker()
 
 	// 姣忔棩灏嗘父鏍囧線鍚庢帹涓€澶?
 	_, err = CronShared.AddFunc("0 0 0 * * *", ss.refreshMonthlyServiceStatus)
 	if err != nil {
 		return nil, err
-	}
-
-	// 姣忓懆鏃ュ噷鏅?4:00 鎵ц绯荤粺瀛樺偍缁存姢
-	_, err = CronShared.AddFunc("0 0 4 * * 0", PerformMaintenance)
-	if err != nil {
-		log.Printf("NEZHA>> Warning: failed to schedule maintenance task: %v", err)
 	}
 
 	return ss, nil
@@ -199,8 +192,24 @@ func (ss *ServiceSentinel) refreshMonthlyServiceStatus() {
 }
 
 // Dispatch 灏嗕紶鍏ョ殑 ReportData 浼犵粰 鏈嶅姟鐘舵€佹眹鎶ョ閬?
-func (ss *ServiceSentinel) Dispatch(r ReportData) {
+func (ss *ServiceSentinel) Dispatch(r ReportData) bool {
+	if !ss.beginReportDispatch() {
+		return false
+	}
+	defer ss.reportSenders.Done()
+	// 已接收的报告不因传输断开被丢弃；关停会先等待这些发送者。
 	ss.serviceReportChannel <- r
+	return true
+}
+
+func (ss *ServiceSentinel) beginReportDispatch() bool {
+	ss.reportMu.Lock()
+	defer ss.reportMu.Unlock()
+	if ss.reportStopping || ss.serviceReportChannel == nil {
+		return false
+	}
+	ss.reportSenders.Add(1)
+	return true
 }
 
 // sortServices 鎸?DisplayIndex 闄嶅簭銆両D 鍗囧簭鎺掑垪鏈嶅姟鍒楄〃
@@ -549,22 +558,64 @@ func canReportServiceResult(service *model.Service, reporter *model.Server, task
 	return service.UserID == reporter.GetUserID() || userIsAdmin(service.UserID)
 }
 
-// Close shuts down the ServiceSentinel worker goroutine and waits for it to
-// exit. It is idempotent and safe to call more than once.
-//
-// Why this exists: the worker reads multiple package-level globals during
-// each report (Conf, CronShared via notifyCheck, NotificationShared via
-// UnMuteNotification, ServerShared, TSDBShared). A test fixture that swaps
-// those globals out in t.Cleanup MUST first call Close() 鈥?otherwise the
-// cleanup write races the still-running worker's read and `go test -race`
-// fires (see security_regression_test.go newServiceMonitorSecurityHarness).
-// Production never calls Close because the process exits with the worker
-// still running, which is fine.
-func (ss *ServiceSentinel) Close() {
+// BeginShutdown 标记排空阶段；已准入的 RPC 在真正结束前仍可发送报告。
+func (ss *ServiceSentinel) BeginShutdown() {
+	if ss == nil {
+		return
+	}
+	ss.reportMu.Lock()
+	ss.shutdownStarted = true
+	ss.reportMu.Unlock()
+}
+
+// Close 排空 worker；测试在替换全局对象之前必须等待它结束。
+func (ss *ServiceSentinel) Close() { _, _ = ss.Shutdown(context.Background()) }
+
+// Shutdown 封闭新报告并排空已接受的报告；ctx 只限制等待，不取消持久化。
+// 全局和局部均未标记停机时，保留返回首个已记录错误的语义。
+func (ss *ServiceSentinel) Shutdown(ctx context.Context) (drained bool, err error) {
+	if ss == nil || ss.workerDone == nil {
+		return true, nil
+	}
 	ss.closeOnce.Do(func() {
-		close(ss.serviceReportChannel)
-		ss.workerWG.Wait()
+		ss.reportMu.Lock()
+		ss.reportStopping = true
+		ss.reportMu.Unlock()
+		go func() {
+			ss.reportSenders.Wait()
+			close(ss.serviceReportChannel)
+		}()
 	})
+	if err := waitForSingletonShutdown(ctx, ss.workerDone); err != nil {
+		return false, err
+	}
+	ss.reportMu.Lock()
+	started := ss.shutdownStarted || IsDashboardShuttingDown()
+	count, historical, shutdownErr := ss.historicalCount, ss.historicalErr, ss.shutdownErr
+	ss.reportMu.Unlock()
+	if !started {
+		return true, historical
+	}
+	if historical != nil {
+		log.Printf("NEZHA>> Warning: %d historical service report persistence failures before shutdown; first: %v", count, historical)
+	}
+	return true, shutdownErr
+}
+
+func (ss *ServiceSentinel) recordReportFailure(err error) {
+	ss.reportMu.Lock()
+	if ss.shutdownStarted || IsDashboardShuttingDown() {
+		if ss.shutdownErr == nil {
+			ss.shutdownErr = err
+		}
+	} else {
+		ss.historicalCount++
+		if ss.historicalErr == nil {
+			ss.historicalErr = err
+		}
+	}
+	ss.reportMu.Unlock()
+	log.Printf("NEZHA>> %v", err)
 }
 
 // worker 鏈嶅姟鐩戞帶鐨勫疄闄呭伐浣滄祦绋?
@@ -575,13 +626,14 @@ func (ss *ServiceSentinel) Close() {
 // drains and exits before the swap, otherwise the race detector trips. See
 // the Close() comment above for the full rationale.
 func (ss *ServiceSentinel) worker() {
+	defer close(ss.workerDone)
 	// 浠庢湇鍔＄姸鎬佹眹鎶ョ閬撹幏鍙栨眹鎶ョ殑鏈嶅姟鏁版嵁
 	for r := range ss.serviceReportChannel {
 		serverShared := ServerShared
 		func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					log.Printf("NEZHA>> Service monitor report processing panicked: %v", recovered)
+					ss.recordReportFailure(fmt.Errorf("service monitor report processing panicked: %v", recovered))
 				}
 			}()
 			ss.processReport(r, serverShared)
@@ -628,11 +680,11 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 			Delay: float64(mh.Delay), Successful: mh.Successful, PacketLoss: packetLoss,
 			ErrorCode: classifyServiceError(mh.Successful, mh.Data),
 		}); err != nil {
-			log.Printf("NEZHA>> Failed to save service monitor metrics to TSDB: %v", err)
+			ss.recordReportFailure(fmt.Errorf("write service %d metrics to TSDB: %w", mh.GetId(), err))
 		}
-		ss.persistServiceHistoryCheckpoint(
-			mh.GetId(), r.Reporter, now, float64(mh.Delay), mh.Successful, mh.Data,
-		)
+		if err := ss.persistServiceHistoryCheckpoint(mh.GetId(), r.Reporter, now, float64(mh.Delay), mh.Successful, mh.Data); err != nil {
+			ss.recordReportFailure(fmt.Errorf("write service %d SQLite checkpoint: %w", mh.GetId(), err))
+		}
 	} else if err := DB.Create(&model.ServiceHistory{
 		ServiceID: mh.GetId(), ServerID: r.Reporter, CreatedAt: now,
 		AvgDelay: float64(mh.Delay), Data: mh.Data,
@@ -649,7 +701,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 			return 1
 		}(),
 	}).Error; err != nil {
-		log.Printf("NEZHA>> Failed to save service monitor metrics: %v", err)
+		ss.recordReportFailure(fmt.Errorf("write service %d SQLite history: %w", mh.GetId(), err))
 	}
 	ss.setLatestResult(cs, reporter, mh, now)
 
@@ -736,7 +788,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 				Up:        rd.Up,
 				Down:      rd.Down,
 			}).Error; err != nil {
-				log.Printf("NEZHA>> Failed to save service monitor metrics: %v", err)
+				ss.recordReportFailure(fmt.Errorf("write service %d SQLite history: %w", mh.GetId(), err))
 			}
 		}
 		ss.serviceCurrentStatusData[mh.GetId()].result = ss.serviceCurrentStatusData[mh.GetId()].result[:0]
@@ -945,10 +997,10 @@ func notifyCheck(r *ReportData, m map[uint64]*model.Server,
 	if isNeedTriggerTask && reporterServer != nil {
 		if stateCode == StatusGood && lastStatus != stateCode {
 			// 褰撳墠鐘舵€佹甯?鍓嶅簭鐘舵€侀潪姝ｅ父鏃?瑙﹀彂鎭㈠浠诲姟
-			go CronShared.SendTriggerTasks(ss.RecoverTriggerTasks, reporterServer.ID, ss.UserID)
+			CronShared.SendTriggerTasks(ss.RecoverTriggerTasks, reporterServer.ID, ss.UserID)
 		} else if lastStatus == StatusGood && lastStatus != stateCode {
 			// 鍓嶅簭鐘舵€佹甯?褰撳墠鐘舵€侀潪姝ｅ父鏃?瑙﹀彂澶辫触浠诲姟
-			go CronShared.SendTriggerTasks(ss.FailTriggerTasks, reporterServer.ID, ss.UserID)
+			CronShared.SendTriggerTasks(ss.FailTriggerTasks, reporterServer.ID, ss.UserID)
 		}
 	}
 }

@@ -109,15 +109,32 @@ type HostReportResult struct {
 	Transfer Transfer
 }
 
-func (s *Server) RuntimeHandle() RuntimeHandle {
-	runtimeHolderInitMu.Lock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		holder = &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastActive: s.LastActive, lastReportAt: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot}
-		s.runtime.Store(holder)
+// ensureRuntimeHolder 只在首次从兼容字段构造 holder 时获取全局锁；
+// 调用者获取节点锁时不能继续持有该全局锁。
+func (s *Server) ensureRuntimeHolder() *serverRuntimeHolder {
+	if holder := s.runtime.Load(); holder != nil {
+		return holder
 	}
-	runtimeHolderInitMu.Unlock()
-	return RuntimeHandle{holder: holder}
+	runtimeHolderInitMu.Lock()
+	defer runtimeHolderInitMu.Unlock()
+	if holder := s.runtime.Load(); holder != nil {
+		return holder
+	}
+	holder := &serverRuntimeHolder{
+		canonical:    s,
+		state:        cloneHostState(s.State),
+		host:         cloneHost(s.Host),
+		lastActive:   s.LastActive,
+		lastReportAt: s.LastActive,
+		prevIn:       s.PrevTransferInSnapshot,
+		prevOut:      s.PrevTransferOutSnapshot,
+	}
+	s.runtime.Store(holder)
+	return holder
+}
+
+func (s *Server) RuntimeHandle() RuntimeHandle {
+	return RuntimeHandle{holder: s.ensureRuntimeHolder()}
 }
 
 func (handle RuntimeHandle) ApplyHostReport(host *Host, createdAt time.Time, persist func(Transfer) error) (HostReportResult, error) {
@@ -286,13 +303,24 @@ func (s *Server) GetTaskStream() pb.NezhaService_RequestTaskServer {
 // edit/transfer rotations replacing *Server in the singleton map still share
 // a single lock across the old and new objects pointing at the same stream.
 func (s *Server) SendTask(task *pb.Task) error {
+	_, err := s.SendTaskIf(task, nil)
+	return err
+}
+
+// SendTaskIf 取得当前流发送锁后再执行准入复核；allow 返回 false 时不发送，返回 (false, nil)。
+// allow 只能执行短暂的内存检查，不得等待网络、执行 DB 操作或再次发送任务。
+// 返回 true 表示已调用流的 Send，不代表 Agent 已收到或执行任务。
+func (s *Server) SendTaskIf(task *pb.Task, allow func() bool) (bool, error) {
 	h := s.taskStream.Load()
 	if h == nil {
-		return ErrTaskStreamOffline
+		return false, ErrTaskStreamOffline
 	}
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
-	return h.s.Send(task)
+	if allow != nil && !allow() {
+		return false, nil
+	}
+	return true, h.s.Send(task)
 }
 
 // AttachStateStream returns the ownership generation used to serialize state
@@ -301,17 +329,7 @@ func (s *Server) AttachStateStream(stream pb.NezhaService_ReportSystemStateServe
 	if stream == nil {
 		return StateStreamLease{}
 	}
-	runtimeHolderInitMu.Lock()
-	defer runtimeHolderInitMu.Unlock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		candidate := &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastActive: s.LastActive, lastReportAt: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot}
-		if s.runtime.CompareAndSwap(nil, candidate) {
-			holder = candidate
-		} else {
-			holder = s.runtime.Load()
-		}
-	}
+	holder := s.ensureRuntimeHolder()
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.generation++
@@ -342,17 +360,7 @@ type RuntimeSnapshot struct {
 }
 
 func (s *Server) RuntimeSnapshot() RuntimeSnapshot {
-	runtimeHolderInitMu.Lock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		candidate := &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), lastActive: s.LastActive, lastReportAt: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot}
-		if s.runtime.CompareAndSwap(nil, candidate) {
-			holder = candidate
-		} else {
-			holder = s.runtime.Load()
-		}
-	}
-	runtimeHolderInitMu.Unlock()
+	holder := s.ensureRuntimeHolder()
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	if holder.canonical == s {
@@ -373,25 +381,16 @@ func (s *Server) RuntimeSnapshot() RuntimeSnapshot {
 }
 
 func (s *Server) SetTransferSnapshots(inbound, outbound uint64) bool {
-	runtimeHolderInitMu.Lock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		holder = &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), lastActive: s.LastActive, lastReportAt: s.LastActive}
-		s.runtime.Store(holder)
-	}
-	runtimeHolderInitMu.Unlock()
+	holder := s.ensureRuntimeHolder()
 	holder.mu.Lock()
+	defer holder.mu.Unlock()
 	if holder.canonical != s {
-		holder.mu.Unlock()
 		return false
 	}
 	holder.prevIn = inbound
 	holder.prevOut = outbound
-	if holder.canonical != nil {
-		holder.canonical.PrevTransferInSnapshot = inbound
-		holder.canonical.PrevTransferOutSnapshot = outbound
-	}
-	holder.mu.Unlock()
+	s.PrevTransferInSnapshot = inbound
+	s.PrevTransferOutSnapshot = outbound
 	return true
 }
 
@@ -404,21 +403,38 @@ func (s *Server) TransferSnapshotDelta() (inbound, outbound, snapshotIn, snapsho
 }
 
 func (s *Server) TransferDeltaAndAdvance() (inbound, outbound uint64, deltaIn, deltaOut uint64) {
-	runtimeHolderInitMu.Lock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		holder = &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastActive: s.LastActive, lastReportAt: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot}
-		s.runtime.Store(holder)
-	}
-	runtimeHolderInitMu.Unlock()
+	inbound, outbound, deltaIn, deltaOut, _ = s.transferDeltaAndAdvance(nil)
+	return
+}
+
+// RecordTransferDelta persists a nonempty delta before advancing the runtime
+// snapshot. Host reports use the same holder lock, so a failed write remains
+// available for the next sample without racing an agent boot transition.
+func (s *Server) RecordTransferDelta(createdAt time.Time, persist func(Transfer) error) error {
+	_, _, _, _, err := s.transferDeltaAndAdvance(func(in, out uint64) error {
+		if in == 0 && out == 0 {
+			return nil
+		}
+		return persist(Transfer{Common: Common{CreatedAt: createdAt}, ServerID: s.ID, In: in, Out: out})
+	})
+	return err
+}
+
+func (s *Server) transferDeltaAndAdvance(persist func(in, out uint64) error) (inbound, outbound uint64, deltaIn, deltaOut uint64, err error) {
+	holder := s.ensureRuntimeHolder()
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	if holder.canonical != s || holder.state == nil {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, nil
 	}
 	inbound, outbound = holder.state.NetInTransfer, holder.state.NetOutTransfer
 	deltaIn = inbound - min(inbound, holder.prevIn)
 	deltaOut = outbound - min(outbound, holder.prevOut)
+	if persist != nil {
+		if err = persist(deltaIn, deltaOut); err != nil {
+			return
+		}
+	}
 	holder.prevIn, holder.prevOut = inbound, outbound
 	if holder.canonical != nil {
 		holder.canonical.PrevTransferInSnapshot = inbound
@@ -448,23 +464,14 @@ func cloneHost(host *Host) *Host {
 }
 
 func (s *Server) SetHost(host *Host) bool {
-	runtimeHolderInitMu.Lock()
-	holder := s.runtime.Load()
-	if holder == nil {
-		holder = &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), lastActive: s.LastActive, lastReportAt: s.LastActive}
-		s.runtime.Store(holder)
-	}
-	runtimeHolderInitMu.Unlock()
+	holder := s.ensureRuntimeHolder()
 	holder.mu.Lock()
+	defer holder.mu.Unlock()
 	if holder.canonical != s {
-		holder.mu.Unlock()
 		return false
 	}
 	holder.host = cloneHost(host)
-	if holder.canonical != nil {
-		holder.canonical.Host = cloneHost(host)
-	}
-	holder.mu.Unlock()
+	s.Host = cloneHost(host)
 	return true
 }
 
@@ -473,6 +480,7 @@ func (s *Server) SetHost(host *Host) bool {
 // so model-layer callers can branch on it without an import cycle.
 var ErrTaskStreamOffline = errors.New("agent task stream offline")
 
+// InitServer 初始化尚未发布到运行时的服务器。
 func InitServer(s *Server) {
 	s.Host = &Host{}
 	s.State = &HostState{}
@@ -481,32 +489,23 @@ func InitServer(s *Server) {
 	s.runtime.Store(&serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastReportAt: time.Now()})
 }
 
+// CopyFromRunningServer 将运行态移交给尚未发布的替换对象。
 func (s *Server) CopyFromRunningServer(old *Server) {
-	runtimeHolderInitMu.Lock()
-	defer runtimeHolderInitMu.Unlock()
-	s.GeoIP = old.GeoIP
-	// Adopt the holder pointer verbatim so the new *Server shares the send
-	// mutex AND the stream identity with the old *Server; constructing a fresh
-	// holder via SetTaskStream(GetTaskStream()) would give the new object its
-	// own mutex, letting two *Server pointers race SendMsg on the same stream
-	// during the edit/transfer rotation window.
-	s.adoptTaskStreamHolder(old.taskStream.Load())
-	holder := old.runtime.Load()
-	if holder == nil {
-		holder = &serverRuntimeHolder{canonical: old, state: cloneHostState(old.State), host: cloneHost(old.Host), lastActive: old.LastActive, lastReportAt: old.LastActive, prevIn: old.PrevTransferInSnapshot, prevOut: old.PrevTransferOutSnapshot}
-		old.runtime.CompareAndSwap(nil, holder)
-		holder = old.runtime.Load()
-	}
+	holder := old.ensureRuntimeHolder()
 	holder.mu.Lock()
-	holder.canonical = s
-	s.runtime.Store(holder)
+	defer holder.mu.Unlock()
+
+	s.GeoIP = old.GeoIP
+	s.ConfigCache = old.ConfigCache
+	// Share the RequestTask stream's send mutex across the old and new server.
+	s.adoptTaskStreamHolder(old.taskStream.Load())
 	s.State = cloneHostState(holder.state)
 	s.Host = cloneHost(holder.host)
 	s.LastActive = holder.lastActive
 	s.PrevTransferInSnapshot = holder.prevIn
 	s.PrevTransferOutSnapshot = holder.prevOut
-	holder.mu.Unlock()
-	s.ConfigCache = old.ConfigCache
+	holder.canonical = s
+	s.runtime.Store(holder)
 }
 
 func (s *Server) AfterFind(tx *gorm.DB) error {

@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"google.golang.org/grpc/metadata"
@@ -52,6 +53,34 @@ func authCheckWithBothKeyStyles(hyphenSecret, underscoreSecret, uuid string) (ui
 // only work for callers that bypass check() and exercise the inner helpers.
 const authHandshakeUUID = "11111111-1111-1111-1111-111111111111"
 
+func seedRPCFixtureUsers(t *testing.T, db *gorm.DB, users map[uint64]model.UserInfo, secrets map[string]uint64) {
+	t.Helper()
+	for id, info := range users {
+		if id == 0 {
+			continue
+		}
+		if info.Username == "" {
+			info.Username = fmt.Sprintf("fixture-agent-user-%d", id)
+		}
+		if info.AgentSecret == "" {
+			for secret, uid := range secrets {
+				if uid == id {
+					info.AgentSecret = secret
+					break
+				}
+			}
+		}
+		user := &model.User{
+			Common: model.Common{ID: id}, Username: info.Username, Role: info.Role, AgentSecret: info.AgentSecret,
+		}
+		if err := db.Create(user).Error; err != nil {
+			t.Fatalf("seed agent user: %v", err)
+		}
+		info.AgentSecret = user.AgentSecret
+		users[id] = info
+	}
+}
+
 // setupAuthHandshakeFixture seeds a single server (id=11, owner=user 100,
 // real UUID) plus the user-secret tables so the global-secret fall-through
 // in check() has something to match. Mirrors setupAuthAgentFixture's reset
@@ -68,9 +97,14 @@ func setupAuthHandshakeFixture(t *testing.T) func() {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}, &model.WAF{}); err != nil {
+	if err := db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}, &model.WAF{}, &model.User{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	users := map[uint64]model.UserInfo{
+		100: {Role: model.RoleMember, AgentSecret: "alice-global"},
+		200: {Role: model.RoleMember, AgentSecret: "bob-global"},
+	}
+	seedRPCFixtureUsers(t, db, users, nil)
 	if err := db.Create(&model.Server{
 		Common: model.Common{ID: 11, UserID: 100},
 		UUID:   authHandshakeUUID,
@@ -86,10 +120,7 @@ func setupAuthHandshakeFixture(t *testing.T) func() {
 	singleton.ServerTransferShared = singleton.NewServerTransferClass()
 
 	singleton.UserLock.Lock()
-	singleton.UserInfoMap = map[uint64]model.UserInfo{
-		100: {Role: model.RoleMember, AgentSecret: "alice-global"},
-		200: {Role: model.RoleMember, AgentSecret: "bob-global"},
-	}
+	singleton.UserInfoMap = users
 	singleton.AgentSecretToUserId = map[string]uint64{
 		"alice-global": 100,
 		"bob-global":   200,
@@ -159,14 +190,25 @@ func setupAuthAgentFixture(t *testing.T) func() {
 	originalDB := singleton.DB
 	originalServerShared := singleton.ServerShared
 	originalServerTransferShared := singleton.ServerTransferShared
+	singleton.UserLock.RLock()
+	originalUsers := singleton.UserInfoMap
+	singleton.UserLock.RUnlock()
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}); err != nil {
+	if err := db.AutoMigrate(&model.Server{}, &model.ServerTransfer{}, &model.User{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	users := map[uint64]model.UserInfo{
+		100: {Role: model.RoleMember},
+		200: {Role: model.RoleMember},
+	}
+	seedRPCFixtureUsers(t, db, users, nil)
+	singleton.UserLock.Lock()
+	singleton.UserInfoMap = users
+	singleton.UserLock.Unlock()
 	if err := db.Create(&model.Server{
 		Common: model.Common{ID: 1, UserID: 100},
 		UUID:   "uuid-alice",
@@ -192,6 +234,9 @@ func setupAuthAgentFixture(t *testing.T) func() {
 		singleton.DB = originalDB
 		singleton.ServerShared = originalServerShared
 		singleton.ServerTransferShared = originalServerTransferShared
+		singleton.UserLock.Lock()
+		singleton.UserInfoMap = originalUsers
+		singleton.UserLock.Unlock()
 	}
 }
 

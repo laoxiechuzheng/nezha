@@ -313,9 +313,10 @@ func setupApplyConfigAuthzFixture(t *testing.T, servers []*model.Server, users m
 	singleton.DB = db
 	singleton.Conf = &singleton.ConfigClass{Config: &model.Config{}}
 	singleton.Loc = time.UTC
-	if err := singleton.DB.AutoMigrate(model.Server{}, model.ServerTransfer{}); err != nil {
+	if err := singleton.DB.AutoMigrate(model.Server{}, model.ServerTransfer{}, model.User{}); err != nil {
 		t.Fatal(err)
 	}
+	seedRPCFixtureUsers(t, db, users, agentSecrets)
 	for _, server := range servers {
 		if err := singleton.DB.Create(server).Error; err != nil {
 			t.Fatal(err)
