@@ -152,3 +152,25 @@ func TestProxySecretMatches(t *testing.T) {
 		t.Fatal("unexpected match result")
 	}
 }
+
+func TestWebAllowlistRealIPSource(t *testing.T) {
+	trusted := mustPrefixes(t, "172.24.0.1")
+	for _, tt := range []struct {
+		peer, value, want string
+		via               bool
+	}{
+		{"172.24.0.1", "203.0.113.8", "203.0.113.8", true},
+		{"172.24.0.1", "172.24.0.1", "172.24.0.1", true},
+		{"172.24.0.1", "::ffff:192.0.2.1,172.24.0.1", "192.0.2.1", true},
+		{"172.24.0.1", "bad", "172.24.0.1", false},
+		{"172.24.0.1", "", "172.24.0.1", false},
+		{"198.51.100.3", "203.0.113.8", "198.51.100.3", false},
+	} {
+		peer := netip.MustParseAddr(tt.peer)
+		ip, ok, via := ResolveClientIPWithSource(peer, "X-Real-IP", []string{tt.value}, trusted)
+		legacy, legacyOK := ResolveClientIP(peer, "X-Real-IP", []string{tt.value}, trusted)
+		if !ok || !legacyOK || legacy != ip || ip.String() != tt.want || via != tt.via {
+			t.Errorf("%+v => %v %v %v", tt, ip, ok, via)
+		}
+	}
+}

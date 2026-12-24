@@ -31,7 +31,7 @@ func ctxWithRealIP(ctx context.Context) (context.Context, error) {
 	}
 	ctx = context.WithValue(ctx, model.CtxKeyConnectingIP{}, connectingIp)
 
-	header := singleton.Conf.AgentRealIPHeader
+	_, header := singleton.Conf.RealIPHeaders()
 	if header == model.ConfigUsePeerIP {
 		header = ""
 	}

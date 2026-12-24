@@ -250,8 +250,8 @@ func PerformMaintenance() {
 }
 
 // IPDesensitize 根据设置选择是否对IP进行打码处理 返回处理后的IP(关闭打码则返回原IP)
-func IPDesensitize(ip string) string {
-	if Conf.EnablePlainIPInNotification {
+func IPDesensitize(ip string, plain bool) string {
+	if plain {
 		return ip
 	}
 	return utils.IPDesensitize(ip)

@@ -79,7 +79,8 @@ func normalizeAddr(ip netip.Addr) (netip.Addr, bool) {
 	return ip, true
 }
 
-func isTrusted(ip netip.Addr, trusted []netip.Prefix) bool {
+// IsTrustedPeer reports whether the normalized TCP peer may supply a real IP.
+func IsTrustedPeer(ip netip.Addr, trusted []netip.Prefix) bool {
 	for _, p := range trusted {
 		if p.Contains(ip) {
 			return true
@@ -106,9 +107,16 @@ func isTrusted(ip netip.Addr, trusted []netip.Prefix) bool {
 // ok is false only when the peer itself cannot be parsed and no trusted
 // header could replace it.
 func ResolveClientIP(peer netip.Addr, header string, headerValues []string, trusted []netip.Prefix) (netip.Addr, bool) {
+	ip, ok, _ := ResolveClientIPWithSource(peer, header, headerValues, trusted)
+	return ip, ok
+}
+
+// ResolveClientIPWithSource also reports whether a valid proxy header,
+// rather than the peer fallback, supplied the resulting client IP.
+func ResolveClientIPWithSource(peer netip.Addr, header string, headerValues []string, trusted []netip.Prefix) (netip.Addr, bool, bool) {
 	peer, peerOK := normalizeAddr(peer)
-	if !peerOK || header == "" || !isTrusted(peer, trusted) {
-		return peer, peerOK
+	if !peerOK || header == "" || !IsTrustedPeer(peer, trusted) {
+		return peer, peerOK, false
 	}
 
 	var entries []string
@@ -126,19 +134,19 @@ func ResolveClientIP(peer netip.Addr, header string, headerValues []string, trus
 		sawEntry = true
 		ip, ok := ParseRemoteAddr(strings.Trim(raw, `"`))
 		if !ok {
-			return peer, true
+			return peer, true, false
 		}
-		if !isTrusted(ip, trusted) {
-			return ip, true
+		if !IsTrustedPeer(ip, trusted) {
+			return ip, true, true
 		}
 		leftmostTrusted = ip
 	}
 	if sawEntry && leftmostTrusted.IsValid() {
 		// Every hop is a trusted proxy: the request originated on a trusted
 		// host, use the original client entry.
-		return leftmostTrusted, true
+		return leftmostTrusted, true, true
 	}
-	return peer, true
+	return peer, true, false
 }
 
 // ProxySecretMatches reports whether values carries exactly one value equal

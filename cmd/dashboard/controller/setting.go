@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 
@@ -29,12 +30,15 @@ func listConfig(c *gin.Context) (*model.SettingResponse, error) {
 		isAdmin = user.Role.IsAdmin()
 	}
 
-	config := *singleton.Conf
-	config.Language = strings.ReplaceAll(config.Language, "_", "-")
+	config := singleton.Conf
+	config.RLock()
+	defer config.RUnlock()
+	guests := config.ConfigForGuests
+	guests.Language = strings.ReplaceAll(guests.Language, "_", "-")
 
 	conf := model.SettingResponse{
 		Config: model.Setting{
-			ConfigForGuests:                config.ConfigForGuests,
+			ConfigForGuests:                guests,
 			ConfigDashboard:                config.ConfigDashboard,
 			IgnoredIPNotificationServerIDs: config.IgnoredIPNotificationServerIDs,
 			Oauth2Providers:                config.Oauth2Providers,
@@ -45,15 +49,14 @@ func listConfig(c *gin.Context) (*model.SettingResponse, error) {
 	}
 
 	if !authorized || !isAdmin {
-		configForGuests := config.ConfigForGuests
 		var configDashboard model.ConfigDashboard
 		if authorized {
-			configDashboard.AgentTLS = singleton.Conf.AgentTLS
-			configDashboard.InstallHost = singleton.Conf.InstallHost
+			configDashboard.AgentTLS = config.AgentTLS
+			configDashboard.InstallHost = config.InstallHost
 		}
 		conf = model.SettingResponse{
 			Config: model.Setting{
-				ConfigForGuests: configForGuests,
+				ConfigForGuests: guests,
 				ConfigDashboard: configDashboard,
 				Oauth2Providers: config.Oauth2Providers,
 			},
@@ -63,6 +66,11 @@ func listConfig(c *gin.Context) (*model.SettingResponse, error) {
 
 	return &conf, nil
 }
+
+// Serialize post-commit side effects with PATCH, without holding Config.mu
+// during MCP stream revocation or localization work.
+var settingsMutation sync.Mutex
+var errWebIPHeaderProtected = errors.New("ApiErrorForbidden: disable web IP allowlist before changing web_real_ip_header")
 
 // Edit config
 // @Summary Edit config
@@ -93,62 +101,68 @@ func updateConfig(c *gin.Context) (any, error) {
 		return nil, errors.New("invalid user template")
 	}
 
-	singleton.Conf.Language = strings.ReplaceAll(sf.Language, "-", "_")
-
-	singleton.Conf.EnableIPChangeNotification = sf.EnableIPChangeNotification
-	singleton.Conf.EnablePlainIPInNotification = sf.EnablePlainIPInNotification
-	singleton.Conf.Cover = sf.Cover
-	singleton.Conf.InstallHost = sf.InstallHost
-	singleton.Conf.DashboardHost = sf.DashboardHost
-	singleton.Conf.ReservedHosts = sf.ReservedHosts
-	singleton.Conf.IgnoredIPNotification = sf.IgnoredIPNotification
-	singleton.Conf.IPChangeNotificationGroupID = sf.IPChangeNotificationGroupID
-	singleton.Conf.SiteName = sf.SiteName
-	singleton.Conf.DNSServers = sf.DNSServers
-	singleton.Conf.CustomCode = sf.CustomCode
-	singleton.Conf.CustomCodeDashboard = sf.CustomCodeDashboard
-	for _, w := range []string{
-		singleton.Conf.RealIPHeaderWarning("web_real_ip_header", singleton.Conf.WebRealIPHeader, sf.WebRealIPHeader),
-		singleton.Conf.RealIPHeaderWarning("agent_real_ip_header", singleton.Conf.AgentRealIPHeader, sf.AgentRealIPHeader),
-	} {
-		if w != "" {
-			log.Printf("NEZHA>> WARNING: %s", w)
+	settingsMutation.Lock()
+	defer settingsMutation.Unlock()
+	var cleanup bool
+	err := singleton.Conf.UpdateSettings(func(save func() error) error {
+		header := singleton.Conf.WebRealIPHeader
+		if sf.WebRealIPHeader != nil {
+			header = *sf.WebRealIPHeader
+			if singleton.Conf.WebAllowlist.Enabled && header != singleton.Conf.WebRealIPHeader {
+				return errWebIPHeaderProtected
+			}
 		}
-	}
-	singleton.Conf.WebRealIPHeader = sf.WebRealIPHeader
-	singleton.Conf.AgentRealIPHeader = sf.AgentRealIPHeader
-	singleton.Conf.AgentTLS = sf.AgentTLS
-	singleton.Conf.UserTemplate = sf.UserTemplate
-	mcpWasEnabled := singleton.Conf.MCPEnabled()
-	mcpNext := resolveSettingEnableMCP(sf.EnableMCP, mcpWasEnabled)
+		singleton.Conf.Language = strings.ReplaceAll(sf.Language, "-", "_")
 
-	if err := applyEnableMCPTransition(
-		mcpWasEnabled, mcpNext,
-		singleton.Conf.SetMCPEnabled,
-		singleton.Conf.Save,
-		fireMCPKillSwitch,
-	); err != nil {
+		singleton.Conf.EnableIPChangeNotification = sf.EnableIPChangeNotification
+		singleton.Conf.EnablePlainIPInNotification = sf.EnablePlainIPInNotification
+		singleton.Conf.Cover = sf.Cover
+		singleton.Conf.InstallHost = sf.InstallHost
+		singleton.Conf.DashboardHost = sf.DashboardHost
+		singleton.Conf.ReservedHosts = sf.ReservedHosts
+		singleton.Conf.IgnoredIPNotification = sf.IgnoredIPNotification
+		singleton.Conf.IPChangeNotificationGroupID = sf.IPChangeNotificationGroupID
+		singleton.Conf.SiteName = sf.SiteName
+		singleton.Conf.DNSServers = sf.DNSServers
+		singleton.Conf.CustomCode = sf.CustomCode
+		singleton.Conf.CustomCodeDashboard = sf.CustomCodeDashboard
+		for _, w := range []string{
+			singleton.Conf.RealIPHeaderWarning("web_real_ip_header", singleton.Conf.WebRealIPHeader, header),
+			singleton.Conf.RealIPHeaderWarning("agent_real_ip_header", singleton.Conf.AgentRealIPHeader, sf.AgentRealIPHeader),
+		} {
+			if w != "" {
+				log.Printf("NEZHA>> WARNING: %s", w)
+			}
+		}
+		singleton.Conf.WebRealIPHeader = header
+		singleton.Conf.AgentRealIPHeader = sf.AgentRealIPHeader
+		singleton.Conf.AgentTLS = sf.AgentTLS
+		singleton.Conf.UserTemplate = sf.UserTemplate
+		mcpWasEnabled := singleton.Conf.MCPEnabled()
+		mcpNext := resolveSettingEnableMCP(sf.EnableMCP, mcpWasEnabled)
+
+		singleton.Conf.EnableMCP = mcpNext
+		return applyEnableMCPTransition(mcpWasEnabled, mcpNext, singleton.Conf.SetMCPEnabled, save, func() { cleanup = true })
+	})
+	if errors.Is(err, errWebIPHeaderProtected) {
+		return nil, err
+	}
+	if err != nil {
 		return nil, newGormError("%v", err)
 	}
-
-	singleton.OnUpdateLang(singleton.Conf.Language)
+	if cleanup {
+		fireMCPKillSwitch()
+	}
+	singleton.OnUpdateLang(strings.ReplaceAll(sf.Language, "-", "_"))
 	return nil, nil
 }
 
-// applyEnableMCPTransition commits the new EnableMCP value and persists it,
-// guaranteeing the in-memory flag and the kill-switch cleanup stay consistent
-// with what actually reached durable storage:
-//   - setVal(next) is applied so Save serialises the new value.
-//   - If save fails, the flag is rolled back to prev and no cleanup runs, so a
-//     failed disable cannot leave the dashboard half-disabled (new requests
-//     rejected while in-flight RPC/streams/URLs are never revoked).
-//   - cleanup runs only on a persisted enabled->disabled transition.
+// Only a durable change may be observed by concurrent MCP requests.
 func applyEnableMCPTransition(prev, next bool, setVal func(bool), save func() error, cleanup func()) error {
-	setVal(next)
 	if err := save(); err != nil {
-		setVal(prev)
 		return err
 	}
+	setVal(next)
 	if prev && !next {
 		cleanup()
 	}

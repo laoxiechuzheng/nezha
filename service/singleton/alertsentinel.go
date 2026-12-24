@@ -289,17 +289,18 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 		// 始终触发模式或上次检查不为失败时触发报警（跳过单次触发+上次失败的情况）
 		if alert.TriggerMode == model.ModeAlwaysTrigger || alertsPrevState[alert.ID][server.ID] != _RuleCheckFail {
 			// 纯 IP 变更事件：触发故障任务与通知后立即复位为"通过"，不产生 3 秒后的"恢复"通知/恢复任务。
+			plain := Conf.DashboardSettings().EnablePlainIPInNotification
 			if change, ok := ipChangeIncident(alert, points[len(points)-1], server.ID); ok {
 				alertsPrevState[alert.ID][server.ID] = _RuleCheckPass
 				CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
 				go NotificationShared.SendNotification(alert.NotificationGroupID,
 					fmt.Sprintf("[%s] %s, %s => %s", Localizer.T("IP Changed"), server.Name,
-						IPDesensitize(change.Previous), IPDesensitize(change.Current)),
+						IPDesensitize(change.Previous, plain), IPDesensitize(change.Current, plain)),
 					"", &curServer)
 			} else {
 				alertsPrevState[alert.ID][server.ID] = _RuleCheckFail
 				message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Incident"),
-					server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
+					server.Name, IPDesensitize(server.GeoIP.IP.Join(), plain), alert.Name)
 				CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
 				go NotificationShared.SendNotification(alert.NotificationGroupID, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), &curServer)
 				// 清除恢复通知的静音缓存
@@ -309,8 +310,9 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 	} else {
 		// 本次通过检查但上一次的状态为失败，则发送恢复通知
 		if alertsPrevState[alert.ID][server.ID] == _RuleCheckFail {
+			plain := Conf.DashboardSettings().EnablePlainIPInNotification
 			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Resolved"),
-				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
+				server.Name, IPDesensitize(server.GeoIP.IP.Join(), plain), alert.Name)
 			CronShared.SendTriggerTasks(alert.RecoverTriggerTasks, curServer.ID, alert.UserID)
 			go NotificationShared.SendNotification(alert.NotificationGroupID, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), &curServer)
 			// 清除失败通知的静音缓存

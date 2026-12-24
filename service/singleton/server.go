@@ -260,7 +260,7 @@ func (c *ServerClass) UpdateDDNS(server *model.Server, ip *model.IP) error {
 	if c.ddnsDispatcher == nil {
 		return fmt.Errorf("DDNS dispatcher is not initialized")
 	}
-	dnsServers := configuredDNSServers(Conf.DNSServers)
+	dnsServers := configuredDNSServers(Conf.DashboardSettings().DNSServers)
 	selectedIP := ip
 	if selectedIP == nil {
 		if server.GeoIP == nil {

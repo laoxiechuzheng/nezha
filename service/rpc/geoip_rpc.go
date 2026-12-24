@@ -40,13 +40,12 @@ func (s *NezhaHandler) ReportGeoIP(ctx context.Context, report *pb.GeoIP) (*pb.G
 		return nil, err
 	}
 	previousIP := previousGeoIP.IP.IPv4Addr
-	if changed && singleton.Conf.EnableIPChangeNotification &&
-		((singleton.Conf.Cover == model.ConfigCoverAll && !singleton.Conf.IgnoredIPNotificationServerIDs[clientID]) ||
-			(singleton.Conf.Cover == model.ConfigCoverIgnoreAll && singleton.Conf.IgnoredIPNotificationServerIDs[clientID])) &&
-		previousIP != "" && joinedIP != "" {
-		singleton.NotificationShared.SendNotification(singleton.Conf.IPChangeNotificationGroupID,
+	notify, groupID, plain := singleton.Conf.IPNotification(clientID)
+	if changed && notify && previousIP != "" && joinedIP != "" {
+		previousIP, joinedIP = singleton.IPDesensitize(previousIP, plain), singleton.IPDesensitize(joinedIP, plain)
+		singleton.NotificationShared.SendNotification(groupID,
 			fmt.Sprintf("[%s] %s, %s => %s", singleton.Localizer.T("IP Changed"), server.Name,
-				singleton.IPDesensitize(previousIP), singleton.IPDesensitize(joinedIP)), "")
+				previousIP, joinedIP), "")
 	}
 	return &pb.GeoIP{Ip: nil, CountryCode: location, DashboardBootTime: singleton.DashboardBootTime}, nil
 }

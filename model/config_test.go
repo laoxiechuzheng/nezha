@@ -434,3 +434,29 @@ func TestProxyAuthenticatedConstantTimeMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestWebAllowlistEnvOverrideAndJWTFileFallback(t *testing.T) {
+	file := newTempConfig(t, "jwt_secret_key: from-file\nweb_allowlist:\n  enabled: true\n  entries:\n  - 192.0.2.1\n")
+	t.Cleanup(func() { _ = os.Remove(file) })
+	t.Setenv("NZ_WEBALLOWLIST_ENABLED", "false")
+	t.Setenv(JWTSecretEnvKey, "")
+	c := new(Config)
+	if err := c.Read(file, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.WebAllowlist.Enabled || !c.WebAllowlistSnapshot().Matches("192.0.2.1") {
+		t.Fatal("env override lost or entries cleared")
+	}
+	c.jwtSecretFromYAML = false
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(data), "jwt_secret_key: from-file") {
+		t.Fatal("lost on-disk JWT secret")
+	}
+	t.Setenv("NZ_WEBALLOWLIST_ENABLED", "invalid")
+	if err := new(Config).Read(file, nil); err == nil {
+		t.Fatal("accepted invalid env switch")
+	}
+}

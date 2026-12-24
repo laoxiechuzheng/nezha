@@ -163,7 +163,7 @@ func (d *DashboardLifecycle) restartRequest(c *gin.Context) (any, error) {
 // but for maintenance require its cookie source rather than a URL or bearer
 // token. The group rejects PAT before reaching this gate.
 func dashboardMaintenanceCookie(c *gin.Context) {
-	if _, err := c.Cookie("nz-jwt"); err != nil || c.GetHeader("Authorization") != "" {
+	if _, err := c.Cookie("nz-jwt"); err != nil || len(c.Request.Header.Values("Authorization")) != 0 {
 		c.AbortWithStatusJSON(http.StatusForbidden, newErrorResponse(errors.New("administrator browser session required")))
 		return
 	}
@@ -191,6 +191,8 @@ func mountDashboardMaintenance(auth *gin.RouterGroup, lifecycle *DashboardLifecy
 	}, restPATForbiddenMiddleware(), dashboardMaintenanceCookie, dashboardMaintenanceAdmin)
 	ui.GET("/server/:id/uuid", commonHandler(getServerUUID))
 	ui.POST("/server/:id/uuid", commonHandler(rotateServerUUID))
+	ui.GET("/dashboard/web-allowlist", commonHandler(getWebAllowlist))
+	ui.PUT("/dashboard/web-allowlist", commonHandler(putWebAllowlist))
 	ui.GET("/dashboard/runtime", commonHandler(lifecycle.runtimeRequest))
 	ui.POST("/dashboard/restart", commonHandler(lifecycle.restartRequest))
 }

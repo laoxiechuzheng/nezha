@@ -1,13 +1,16 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -137,7 +140,13 @@ type Config struct {
 	// WAF tunes brute-force bans; see model.WAFConfig.
 	WAF WAFConfig `koanf:"waf" json:"waf"`
 
-	trustedProxies []netip.Prefix `koanf:"-" json:"-" yaml:"-"`
+	// WebAllowlist covers Web routes only. Never embed it in public settings.
+	WebAllowlist           WebAllowlistConfig                   `koanf:"web_allowlist" json:"web_allowlist"`
+	webAllowlist           atomic.Pointer[CompiledWebAllowlist] `koanf:"-" json:"-" yaml:"-"`
+	webRealIPHeaderVersion uint64                               `koanf:"-" json:"-" yaml:"-"`
+	realIPHeaders          atomic.Pointer[realIPHeaders]        `koanf:"-" json:"-" yaml:"-"`
+	mu                     sync.RWMutex                         `koanf:"-" json:"-" yaml:"-"`
+	trustedProxies         []netip.Prefix                       `koanf:"-" json:"-" yaml:"-"`
 
 	jwtSecretFromEnv  bool `koanf:"-" json:"-" yaml:"-"`
 	jwtSecretFromYAML bool `koanf:"-" json:"-" yaml:"-"`
@@ -186,6 +195,21 @@ type MemoryConf struct {
 	GoMemLimitMB int64 `koanf:"go_mem_limit_mb" json:"go_mem_limit_mb,omitempty"`
 }
 
+// Preserve integer IDs through koanf's untyped map and startup YAML
+// patches. The default JSON float64 conversion rounds IDs above 2^53.
+type configYAML struct{ utils.KubeYAML }
+
+func keepConfigNumbers(dec *json.Decoder) *json.Decoder {
+	dec.UseNumber()
+	return dec
+}
+
+func (configYAML) Unmarshal(data []byte) (map[string]any, error) {
+	var raw map[string]any
+	err := yaml.Unmarshal(data, &raw, keepConfigNumbers)
+	return raw, err
+}
+
 // Read 读取配置文件并应用
 func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 	c.k = koanf.New(".")
@@ -199,16 +223,39 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 	}
 
 	if _, err := os.Stat(path); err == nil {
-		err = c.k.Load(file.Provider(path), new(utils.KubeYAML), koanf.WithMergeFunc(mergeDedup))
+		err = c.k.Load(file.Provider(path), new(configYAML), koanf.WithMergeFunc(mergeDedup))
 		if err != nil {
 			return err
 		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 
+	// The legacy merge loads YAML last. Preserve an explicit operator
+	// override for this switch even when both sources provide a value.
+	if raw, ok := os.LookupEnv("NZ_WEBALLOWLIST_ENABLED"); ok {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("NZ_WEBALLOWLIST_ENABLED: expected a boolean")
+		}
+		if err := c.k.Set("weballowlist.enabled", enabled); err != nil {
+			return err
+		}
+	}
 	err = c.k.UnmarshalWithConf("", c, koanfConf(c))
 	if err != nil {
 		return err
 	}
+
+	// Reject an invalid policy before generating secrets or changing the file.
+	compiled, err := compileWebAllowlist(c.WebAllowlist)
+	if err != nil {
+		return fmt.Errorf("web_allowlist: %w", err)
+	}
+	c.WebAllowlist = compiled.Config()
+	c.webAllowlist.Store(compiled)
+	c.publishRealIPHeaders()
+	c.mcpEnabled.Store(c.EnableMCP)
 
 	if c.ListenPort == 0 {
 		c.ListenPort = 8008
@@ -278,8 +325,6 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 			return err
 		}
 	}
-
-	c.mcpEnabled.Store(c.EnableMCP)
 
 	if err := c.SetTrustedProxies(c.TrustedProxies); err != nil {
 		return err
@@ -446,47 +491,148 @@ func (c *Config) RotateJWTSecretKeyIfNeeded(currentVersion string) (bool, error)
 }
 
 func (c *Config) patchYAMLField(key string, value any) error {
-	dir := filepath.Dir(c.filePath)
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return err
-	}
-
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	raw := map[string]any{}
 	if data, err := os.ReadFile(c.filePath); err == nil {
-		if len(data) > 0 {
-			if err := yaml.Unmarshal(data, &raw); err != nil {
-				return err
-			}
+		if err := yaml.Unmarshal(data, &raw, keepConfigNumbers); err != nil {
+			return err
+		}
+		if raw == nil {
+			raw = map[string]any{}
 		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 	raw[key] = value
-
 	out, err := yaml.Marshal(raw)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.filePath, out, 0600)
+	return writeAtomic(c.filePath, out)
+}
+
+// Neither the Web nor the gRPC request path should wait on a settings
+// fsync. Publish both names together after a successful settings write.
+type realIPHeaders struct {
+	web, agent string
+	version    uint64
+}
+
+func (c *Config) publishRealIPHeaders() {
+	c.realIPHeaders.Store(&realIPHeaders{c.WebRealIPHeader, c.AgentRealIPHeader, c.webRealIPHeaderVersion})
+}
+
+func (c *Config) RealIPHeaders() (web, agent string) {
+	h := c.headerSnapshot()
+	return h.web, h.agent
+}
+
+// WebRealIPSource binds the header name and its generation to one load.
+func (c *Config) WebRealIPSource() (string, uint64) {
+	h := c.headerSnapshot()
+	return h.web, h.version
+}
+
+func (c *Config) headerSnapshot() realIPHeaders {
+	if h := c.realIPHeaders.Load(); h != nil {
+		return *h
+	}
+	// In-memory configurations constructed without Read.
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return realIPHeaders{c.WebRealIPHeader, c.AgentRealIPHeader, c.webRealIPHeaderVersion}
+}
+
+func (c *Config) RLock()   { c.mu.RLock() }
+func (c *Config) RUnlock() { c.mu.RUnlock() }
+
+// WithWriteLock serializes settings and derived singleton state with every
+// config write. The supplied save function must only run inside fn.
+func (c *Config) WithWriteLock(fn func(save func() error) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	previousHeader := c.WebRealIPHeader
+	if err := fn(c.saveCandidateLocked); err != nil {
+		return err
+	}
+	if previousHeader != c.WebRealIPHeader {
+		c.webRealIPHeaderVersion++
+	}
+	c.publishRealIPHeaders()
+	return nil
 }
 
 func (c *Config) save() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.saveLocked()
+}
+
+func (c *Config) saveLocked() error {
 	c.EnableMCP = c.mcpEnabled.Load()
-	data, err := yaml.Marshal(c)
+	return c.saveCandidateLocked()
+}
+
+// A settings transaction has already staged its prospective EnableMCP.
+// Never read the live atomic switch over it or publish it before Rename.
+func (c *Config) saveCandidateLocked() error {
+	// Only the on-disk representation can include this field. Use a typed
+	// wrapper to avoid rounding uint64 IDs via a map[string]any YAML roundtrip.
+	var secret string
+	if !c.jwtSecretFromEnv && c.JWTSecretKey != "" {
+		hasKey := c.jwtSecretFromYAML
+		if !hasKey {
+			data, err := os.ReadFile(c.filePath)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			var raw map[string]any
+			if err := yaml.Unmarshal(data, &raw, keepConfigNumbers); err != nil {
+				return err
+			}
+			_, hasKey = raw["jwt_secret_key"]
+		}
+		if hasKey {
+			secret = c.JWTSecretKey
+		}
+	}
+	data, err := yaml.Marshal(struct {
+		*Config
+		Secret string `json:"jwt_secret_key,omitempty"`
+	}{c, secret})
 	if err != nil {
 		return err
 	}
-
-	return c.write(data)
+	return writeAtomic(c.filePath, data)
 }
 
-func (c *Config) write(data []byte) error {
-	dir := filepath.Dir(c.filePath)
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
-
-	return os.WriteFile(c.filePath, data, 0600)
+	tmp, err := os.CreateTemp(dir, ".config.yaml.tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if err = tmp.Chmod(0600); err == nil {
+		if _, err = tmp.Write(data); err == nil {
+			err = tmp.Sync()
+		}
+	}
+	// Windows cannot replace the target while our temporary handle is open.
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(name, path)
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
 }
 
 func compareVersion(left, right string) int {
@@ -528,7 +674,13 @@ func koanfConf(c any) koanf.UnmarshalConf {
 		DecoderConfig: &mapstructure.DecoderConfig{
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
 				mapstructure.StringToTimeDurationHookFunc(),
-				utils.TextUnmarshalerHookFunc()),
+				utils.TextUnmarshalerHookFunc(),
+				func(from, to reflect.Type, data any) (any, error) {
+					if from == reflect.TypeFor[string]() && to == reflect.TypeFor[WebAllowlistEntry]() {
+						return WebAllowlistEntry{CIDR: data.(string)}, nil
+					}
+					return data, nil
+				}),
 			Metadata:         nil,
 			Result:           c,
 			WeaklyTypedInput: true,

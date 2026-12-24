@@ -37,10 +37,7 @@ func getRedirectURL(c *gin.Context) string {
 	if forwardedProto := c.Request.Header.Get("X-Forwarded-Proto"); forwardedProto == "https" || strings.HasPrefix(referer, "https://") {
 		scheme = "https://"
 	}
-	host := c.Request.Host
-	if !singleton.IsReservedDashboardHost(host) && singleton.Conf != nil && singleton.Conf.DashboardHost != "" {
-		host = singleton.Conf.DashboardHost
-	}
+	host := singleton.OAuthRedirectHost(c.Request.Host)
 	return scheme + host + "/api/v1/oauth2/callback"
 }
 

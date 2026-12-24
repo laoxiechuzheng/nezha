@@ -33,26 +33,55 @@ func ServeWeb(frontendDist fs.FS, lifecycle *DashboardLifecycle) http.Handler {
 	// default, so its access log showed whatever address a client wrote.
 	// Log the address waf.RealIp resolved instead and trust no headers.
 	_ = r.SetTrustedProxies(nil)
+	// Gin's automatic slash redirects run before *any* middleware.
+	r.RedirectTrailingSlash = false
 	r.Use(gin.LoggerWithFormatter(accessLogFormatter), gin.Recovery())
+	r.Use(waf.RealIp, waf.LocalHealthz, waf.WebAllowlist)
 
 	if singleton.Conf.Debug {
 		gin.SetMode(gin.DebugMode)
 		pprof.Register(r)
-	}
-	if singleton.Conf.Debug {
 		log.Printf("NEZHA>> Swagger(%s) UI available at http://localhost:%d/swagger/index.html", docs.SwaggerInfo.Version, singleton.Conf.ListenPort)
 		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerfiles.Handler))
 	}
 
-	r.Use(waf.RealIp)
 	r.Use(waf.Waf)
 	r.Use(recordPath)
 
 	routers(r, frontendDist, lifecycle)
+	mountSlashRedirects(r)
 
 	kickoffTransferGC()
 
 	return r
+}
+
+// Keep Gin's 301/307 behavior for legacy clients, but dispatch these
+// redirects through the same admission checks as the canonical routes.
+func mountSlashRedirects(r *gin.Engine) {
+	for _, route := range r.Routes() {
+		if route.Path == "/healthz" {
+			continue
+		}
+		canonical, _, _ := strings.Cut(route.Path, "*")
+		alias := toggleSlash(canonical)
+		r.Handle(route.Method, alias, func(c *gin.Context) {
+			target := *c.Request.URL
+			target.Path = toggleSlash(target.Path)
+			code := http.StatusTemporaryRedirect
+			if c.Request.Method == http.MethodGet {
+				code = http.StatusMovedPermanently
+			}
+			c.Redirect(code, target.RequestURI())
+		})
+	}
+}
+
+func toggleSlash(path string) string {
+	if strings.HasSuffix(path, "/") {
+		return strings.TrimSuffix(path, "/")
+	}
+	return path + "/"
 }
 
 // accessLogFormatter is gin's default log line, keyed on the client IP that
@@ -60,6 +89,10 @@ func ServeWeb(frontendDist fs.FS, lifecycle *DashboardLifecycle) http.Handler {
 func accessLogFormatter(p gin.LogFormatterParams) string {
 	if ip, _ := p.Keys[model.CtxKeyRealIPStr].(string); ip != "" {
 		p.ClientIP = ip
+	}
+	// A rejected maintenance query may itself contain a bearer token.
+	if p.Request != nil && p.Request.URL.Query().Has("token") {
+		p.Path = p.Request.URL.EscapedPath()
 	}
 	if p.Latency > time.Minute {
 		p.Latency = p.Latency.Truncate(time.Second)
@@ -76,6 +109,8 @@ func accessLogFormatter(p gin.LogFormatterParams) string {
 }
 
 func routers(r *gin.Engine, frontendDist fs.FS, lifecycle *DashboardLifecycle) {
+	r.GET("/healthz", waf.HealthzHandler)
+	r.HEAD("/healthz", waf.HealthzHandler)
 	authMiddleware, err := jwt.New(initParams())
 	if err != nil {
 		log.Fatal("JWT Error:" + err.Error())
@@ -128,7 +163,7 @@ func routers(r *gin.Engine, frontendDist fs.FS, lifecycle *DashboardLifecycle) {
 	// CSRF middleware applies group-wide. Safe methods short-circuit and
 	// PAT bearer requests bypass — so the only callers gated are
 	// cookie-JWT POST/PATCH/PUT/DELETE, which is exactly the H6 surface.
-	auth := api.Group("", authMw, csrfMiddleware())
+	auth := api.Group("", webAllowlistNoStore, authMw, csrfMiddleware())
 
 	// 「自我管理」类端点 — 显式禁止 PAT 访问（避免 PAT 自我提权链）。
 	patForbidden := restPATForbiddenMiddleware()
@@ -481,22 +516,25 @@ func fallbackToFrontend(frontendDist fs.FS) func(*gin.Context) {
 		}
 
 		fallbackStatusCode := getFallbackStatusCode(c.Request.URL.Path)
+		singleton.Conf.RLock()
+		userTemplate, adminTemplate := singleton.Conf.UserTemplate, singleton.Conf.AdminTemplate
+		singleton.Conf.RUnlock()
 		// Only /dashboard/ belongs to the admin frontend; /dashboard.. must not be trimmed into ../.
 		if strings.HasPrefix(c.Request.URL.Path, "/dashboard/") {
 			stripPath := strings.TrimPrefix(c.Request.URL.Path, "/dashboard/")
-			if checkLocalFileOrFs(c, frontendDist, singleton.Conf.AdminTemplate, stripPath, http.StatusOK) {
+			if checkLocalFileOrFs(c, frontendDist, adminTemplate, stripPath, http.StatusOK) {
 				return
 			}
-			if !checkLocalFileOrFs(c, frontendDist, singleton.Conf.AdminTemplate, "index.html", fallbackStatusCode) {
+			if !checkLocalFileOrFs(c, frontendDist, adminTemplate, "index.html", fallbackStatusCode) {
 				c.JSON(http.StatusNotFound, newErrorResponse(errors.New("404 Not Found")))
 			}
 			return
 		}
 		stripPath := strings.TrimPrefix(c.Request.URL.Path, "/")
-		if checkLocalFileOrFs(c, frontendDist, singleton.Conf.UserTemplate, stripPath, http.StatusOK) {
+		if checkLocalFileOrFs(c, frontendDist, userTemplate, stripPath, http.StatusOK) {
 			return
 		}
-		if !checkLocalFileOrFs(c, frontendDist, singleton.Conf.UserTemplate, "index.html", fallbackStatusCode) {
+		if !checkLocalFileOrFs(c, frontendDist, userTemplate, "index.html", fallbackStatusCode) {
 			c.JSON(http.StatusNotFound, newErrorResponse(errors.New("404 Not Found")))
 		}
 	}

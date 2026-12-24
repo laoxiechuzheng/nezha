@@ -19,7 +19,26 @@ var errorPageTemplate string
 // the TCP peer, or web_real_ip_header when the peer is a trusted proxy that
 // (if trusted_proxy_secret is set) also presented the proxy secret.
 func ClientIP(r *http.Request) (string, bool) {
-	header := singleton.Conf.WebRealIPHeader
+	ip, ok, _ := ResolveRequestIP(r)
+	return ip, ok
+}
+
+const (
+	viaTrustedProxyKey  = "via_trusted_proxy"
+	webSourceVersionKey = "web_real_ip_version"
+)
+
+func WebRealIPVersion(c *gin.Context) uint64 { return c.GetUint64(webSourceVersionKey) }
+
+func ViaTrustedProxy(c *gin.Context) bool { return c.GetBool(viaTrustedProxyKey) }
+
+// ResolveRequestIP returns the address, validity and authenticated proxy origin.
+func ResolveRequestIP(r *http.Request) (string, bool, bool) {
+	header, _ := singleton.Conf.WebRealIPSource()
+	return resolveWithHeader(r, header)
+}
+
+func resolveWithHeader(r *http.Request, header string) (string, bool, bool) {
 	if header == model.ConfigUsePeerIP {
 		header = ""
 	}
@@ -31,21 +50,24 @@ func ClientIP(r *http.Request) (string, bool) {
 		vals = r.Header.Values(header)
 	}
 	peer, _ := utils.ParseRemoteAddr(r.RemoteAddr)
-	ip, ok := utils.ResolveClientIP(peer, header, vals, singleton.Conf.TrustedProxyPrefixes())
+	ip, ok, via := utils.ResolveClientIPWithSource(peer, header, vals, singleton.Conf.TrustedProxyPrefixes())
 	if !ok {
-		return "", false
+		return "", false, false
 	}
-	return ip.String(), true
+	return ip.String(), true, via
 }
 
 // RealIp always populates CtxKeyRealIPStr so the WAF can never be skipped.
 func RealIp(c *gin.Context) {
-	ip, ok := ClientIP(c.Request)
+	header, version := singleton.Conf.WebRealIPSource()
+	ip, ok, via := resolveWithHeader(c.Request, header)
+	c.Set(webSourceVersionKey, version)
 	if !ok {
 		c.AbortWithStatusJSON(http.StatusBadRequest, model.CommonResponse[any]{Success: false, Error: "cannot determine client ip"})
 		return
 	}
 	c.Set(model.CtxKeyRealIPStr, ip)
+	c.Set(viaTrustedProxyKey, via)
 	c.Next()
 }
 

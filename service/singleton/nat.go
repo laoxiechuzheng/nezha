@@ -20,17 +20,29 @@ import (
 // 默认端口下的端口变体也拦得住。反代部署时进程看不到对外域名，运维把它配进
 // Conf.ReservedHosts（逗号分隔）即可让此处覆盖到公网入口。
 func IsReservedDashboardHost(domain string) bool {
-	if Conf == nil {
-		return false
-	}
+	return Conf != nil && reservedDashboardHost(domain, Conf.DashboardSettings())
+}
 
+// OAuthRedirectHost must use the same version of the operator-declared
+// names for both the trust decision and the fallback.
+func OAuthRedirectHost(host string) string {
+	if Conf != nil {
+		cfg := Conf.DashboardSettings()
+		if cfg.DashboardHost != "" && !reservedDashboardHost(host, cfg) {
+			return cfg.DashboardHost
+		}
+	}
+	return host
+}
+
+func reservedDashboardHost(domain string, cfg model.ConfigDashboard) bool {
 	target := splitDashboardHostname(domain)
 	if target == "" {
 		return false
 	}
 
-	hosts := []string{Conf.InstallHost, Conf.DashboardHost, Conf.ListenHost}
-	hosts = append(hosts, strings.Split(Conf.ReservedHosts, ",")...)
+	hosts := []string{cfg.InstallHost, cfg.DashboardHost, Conf.ListenHost}
+	hosts = append(hosts, strings.Split(cfg.ReservedHosts, ",")...)
 	for _, host := range hosts {
 		if reserved := splitDashboardHostname(host); reserved != "" && reserved == target {
 			return true
